@@ -1,0 +1,32 @@
+# Render Free-Tier Blueprint (Docker Web Service)
+# Push this repo to GitHub -> New Blueprint on render.com -> paste GROQ_API_KEY in dashboard env vars.
+
+services:
+  - type: web
+    name: scriptx
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: HOSTNAME
+        value: "0.0.0.0"
+      - key: FREE_DAILY_LIMIT
+        value: "3"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_ANALYSIS_MODEL
+        value: llama-3.3-70b-versatile
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PROXY_URL
+        sync: false
+      - key: COOKIES_B64
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

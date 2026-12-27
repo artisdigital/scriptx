@@ -1,0 +1,234 @@
+import type { Platform } from "./types";
+
+const PLATFORM_HOSTS: Record<Exclude<Platform, "upload">, string[]> = {
+  tiktok: ["tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "m.tiktok.com"],
+  instagram: ["instagram.com", "instagr.am", "m.instagram.com"],
+  youtube: ["youtube.com", "youtu.be", "m.youtube.com"],
+  facebook: ["facebook.com", "fb.watch", "m.facebook.com", "web.facebook.com", "fb.com"],
+};
+
+export interface CanonicalIdentity {
+  platform: Exclude<Platform, "upload">;
+  videoId: string | null;
+  canonicalUrl: string;
+  cacheKey: string | null; // Strict `${platform}:${videoId}`
+  needsRedirectResolution: boolean;
+}
+
+export function detectPlatform(rawUrl: string): Exclude<Platform, "upload"> | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    for (const [platform, domains] of Object.entries(PLATFORM_HOSTS) as [
+      Exclude<Platform, "upload">,
+      string[],
+    ][]) {
+      if (domains.some((d) => host === d || host.endsWith(`.${d}`))) {
+        return platform;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isSupportedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^www\./, "");
+  return Object.values(PLATFORM_HOSTS).some((domains) =>
+    domains.some((d) => host === d || host.endsWith(`.${d}`))
+  );
+}
+
+/**
+ * Extract canonical platform, exact video ID, clean canonical URL, and strict
+ * `platform:canonical_video_id` cache key. Never invents an ID for unresolved short links.
+ */
+export function extractCanonicalIdentity(rawUrl: string): CanonicalIdentity {
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  const path = parsed.pathname.replace(/\/+$/, "");
+
+  const platform = detectPlatform(trimmed);
+  if (!platform) {
+    throw new Error(
+      "Unsupported URL. Paste a valid TikTok, Instagram Reels, YouTube Shorts, or Facebook video link."
+    );
+  }
+
+  if (platform === "tiktok") {
+    // Convert /photo/ID slideshow links to /video/ID so audio extraction works
+    const normalizedPath = path.replace(/\/photo\/(\d+)/i, "/video/$1");
+
+    // Standard: /@handle/video/741902837192014 or /video/741902837192014 or /v/741902837192014.html
+    const userVideoMatch = normalizedPath.match(/^\/(@[^/]+)\/video\/(\d+)/i);
+    if (userVideoMatch) {
+      const handle = userVideoMatch[1];
+      const videoId = userVideoMatch[2];
+      return {
+        platform: "tiktok",
+        videoId,
+        canonicalUrl: `https://www.tiktok.com/${handle}/video/${videoId}`,
+        cacheKey: `tiktok:${videoId}`,
+        needsRedirectResolution: false,
+      };
+    }
+
+    const directIdMatch =
+      normalizedPath.match(/\/(?:video|v|embed\/v2)\/(\d+)/i) ||
+      parsed.searchParams.get("item_id")?.match(/^(\d+)$/);
+    if (directIdMatch) {
+      const videoId = directIdMatch[1];
+      return {
+        platform: "tiktok",
+        videoId,
+        canonicalUrl: `https://www.tiktok.com/video/${videoId}`,
+        cacheKey: `tiktok:${videoId}`,
+        needsRedirectResolution: false,
+      };
+    }
+
+    // Short links (/t/CODE, vm.tiktok.com/CODE, vt.tiktok.com/CODE) MUST be resolved server-side
+    return {
+      platform: "tiktok",
+      videoId: null,
+      canonicalUrl: trimmed,
+      cacheKey: null,
+      needsRedirectResolution: true,
+    };
+  }
+
+  if (platform === "instagram") {
+    const match = path.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+    if (match) {
+      const shortcode = match[1];
+      return {
+        platform: "instagram",
+        videoId: shortcode,
+        canonicalUrl: `https://www.instagram.com/reel/${shortcode}/`,
+        cacheKey: `instagram:${shortcode}`,
+        needsRedirectResolution: false,
+      };
+    }
+
+    // Share links or instagr.am redirects
+    return {
+      platform: "instagram",
+      videoId: null,
+      canonicalUrl: trimmed,
+      cacheKey: null,
+      needsRedirectResolution: true,
+    };
+  }
+
+  if (platform === "youtube") {
+    let videoId: string | null = null;
+    if (host === "youtu.be") {
+      const seg = path.replace(/^\/+/, "").split("/")[0];
+      if (seg && /^[A-Za-z0-9_-]{6,20}$/.test(seg)) {
+        videoId = seg;
+      }
+    } else {
+      const shortsMatch = path.match(/^\/shorts\/([A-Za-z0-9_-]{6,20})/i);
+      const embedMatch = path.match(/^\/(?:embed|live|v)\/([A-Za-z0-9_-]{6,20})/i);
+      const watchV = parsed.searchParams.get("v");
+      if (shortsMatch) videoId = shortsMatch[1];
+      else if (embedMatch) videoId = embedMatch[1];
+      else if (watchV && /^[A-Za-z0-9_-]{6,20}$/.test(watchV)) videoId = watchV;
+    }
+
+    if (videoId) {
+      const isShorts = path.startsWith("/shorts/");
+      return {
+        platform: "youtube",
+        videoId,
+        canonicalUrl: isShorts
+          ? `https://www.youtube.com/shorts/${videoId}`
+          : `https://www.youtube.com/watch?v=${videoId}`,
+        cacheKey: `youtube:${videoId}`,
+        needsRedirectResolution: false,
+      };
+    }
+
+    return {
+      platform: "youtube",
+      videoId: null,
+      canonicalUrl: trimmed,
+      cacheKey: null,
+      needsRedirectResolution: true,
+    };
+  }
+
+  // Facebook
+  const fbReelMatch = path.match(/\/(?:reel|reels)\/(\d+)/i);
+  if (fbReelMatch) {
+    const id = fbReelMatch[1];
+    return {
+      platform: "facebook",
+      videoId: id,
+      canonicalUrl: `https://www.facebook.com/reel/${id}`,
+      cacheKey: `facebook:${id}`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  const fbVideosMatch = path.match(/\/videos\/(?:[^/]+\/)?(\d+)/i);
+  if (fbVideosMatch) {
+    const id = fbVideosMatch[1];
+    return {
+      platform: "facebook",
+      videoId: id,
+      canonicalUrl: `https://www.facebook.com/watch/?v=${id}`,
+      cacheKey: `facebook:${id}`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  const fbWatchV = parsed.searchParams.get("v");
+  if (fbWatchV && /^\d+$/.test(fbWatchV)) {
+    return {
+      platform: "facebook",
+      videoId: fbWatchV,
+      canonicalUrl: `https://www.facebook.com/watch/?v=${fbWatchV}`,
+      cacheKey: `facebook:${fbWatchV}`,
+      needsRedirectResolution: false,
+    };
+  }
+
+  // fb.watch/... or facebook.com/share/r/... must follow redirects server-side
+  return {
+    platform: "facebook",
+    videoId: null,
+    canonicalUrl: trimmed,
+    cacheKey: null,
+    needsRedirectResolution: true,
+  };
+}
+
+export function parseBatchInput(rawText: string): string[] {
+  return rawText
+    .split(/[\n,\s]+/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("http://") || line.startsWith("https://"));
+}
+
+export function getPlatformLabel(platform: Platform | "unknown"): string {
+  switch (platform) {
+    case "tiktok":
+      return "TikTok";
+    case "instagram":
+      return "Instagram Reels";
+    case "youtube":
+      return "YouTube Shorts";
+    case "facebook":
+      return "Facebook";
+    case "upload":
+      return "Direct Upload";
+    default:
+      return "Unknown";
+  }
+}

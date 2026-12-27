@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.*
+node_modules
+.next
+worker/.venv
+worker/__pycache__
+upload
+README.md
+*.log

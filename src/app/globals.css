@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-obsidian-950: #06080a;
+  --color-obsidian-900: #0b0f13;
+  --color-obsidian-850: #10161c;
+  --color-obsidian-800: #161e26;
+  --color-obsidian-700: #222d38;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: #06080a;
+  color: #f3f5f7;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle top-edge ambient emerald sheen — clean atmospheric depth without grid clutter */
+.obsidian-backdrop {
+  background-image: radial-gradient(
+    ellipse 70% 40% at 50% -12%,
+    rgba(16, 185, 129, 0.11),
+    transparent 70%
+  );
+}
+
+/* Precision obsidian scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080b0e;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1f2a33;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2f3f4c;
+}

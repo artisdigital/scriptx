@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+worker/.venv/
+worker/__pycache__/
+worker/tmp/
+*.pyc
+
+# Next.js build output
+.next/
+out/
+
+# Environment & local workspace secrets/config
+.env
+.env.local
+.env.*.local
+.firebaserc
+
+# User uploads & VM home dotfiles (never commit)
+upload/
+.docker/
+*.tsbuildinfo
+.android/
+.gradle/
+.gemini/
+.local/
+.npm/
+.bun/
+.config/
+.cache/
+.bash_logout
+.bashrc
+.profile
+.gitconfig
+.lesshst
+.python_history
+.sudo_as_admin_successful
+.wget-hsts
+
+# OS & logs
+.DS_Store
+*.log
+npm-debug.log*
