@@ -3,6 +3,7 @@ import {
   generateDemoRemixes,
   getPacingVerdict,
 } from "./demo-data";
+import { cleanEnv } from "./env";
 import type {
   RemixScript,
   TranscriptSegment,
@@ -15,20 +16,20 @@ function getLlmProvider(): {
   apiKey: string;
   model: string;
 } | null {
-  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqKey = cleanEnv("GROQ_API_KEY");
   if (groqKey) {
     return {
       endpoint: "https://api.groq.com/openai/v1/chat/completions",
       apiKey: groqKey,
-      model: process.env.GROQ_ANALYSIS_MODEL || "llama-3.3-70b-versatile",
+      model: cleanEnv("GROQ_ANALYSIS_MODEL") || "llama-3.3-70b-versatile",
     };
   }
-  const openaiKey = process.env.OPENAI_API_KEY?.trim();
+  const openaiKey = cleanEnv("OPENAI_API_KEY");
   if (openaiKey) {
     return {
       endpoint: "https://api.openai.com/openai/v1/chat/completions",
       apiKey: openaiKey,
-      model: process.env.OPENAI_ANALYSIS_MODEL || "gpt-4o-mini",
+      model: cleanEnv("OPENAI_ANALYSIS_MODEL") || "gpt-4o-mini",
     };
   }
   return null;

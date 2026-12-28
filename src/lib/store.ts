@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { cleanEnv } from "./env";
 import type {
   BatchJob,
   HookVaultItem,
@@ -6,7 +7,7 @@ import type {
   ScriptXResult,
 } from "./types";
 
-const FREE_DAILY_LIMIT = Number(process.env.FREE_DAILY_LIMIT || "3");
+const FREE_DAILY_LIMIT = Number(cleanEnv("FREE_DAILY_LIMIT") || "3");
 
 // Bump cache schema version whenever canonical hashing changes so stale entries are flushed
 const CACHE_SCHEMA_VERSION = "v2_strict_video_id";
@@ -59,15 +60,14 @@ export function newId(): string {
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(
-    process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() &&
-      process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
-  );
+  const url = cleanEnv("NEXT_PUBLIC_SUPABASE_URL");
+  const key = cleanEnv("SUPABASE_SERVICE_ROLE_KEY");
+  return Boolean(url && /^https?:\/\//i.test(url) && key);
 }
 
 async function supabaseFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const baseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!.replace(/\/+$/, "");
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+  const baseUrl = cleanEnv("NEXT_PUBLIC_SUPABASE_URL")!.replace(/\/+$/, "");
+  const serviceKey = cleanEnv("SUPABASE_SERVICE_ROLE_KEY")!;
   return fetch(`${baseUrl}/rest/v1/${path}`, {
     ...init,
     headers: {

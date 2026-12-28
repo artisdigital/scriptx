@@ -1,3 +1,4 @@
+import { cleanEnv } from "./env";
 import type { TranscriptSegment, WordTimestamp } from "./types";
 import { PipelineError } from "./url-resolver";
 
@@ -5,7 +6,12 @@ const GROQ_TRANSCRIPTIONS_URL =
   "https://api.groq.com/openai/v1/audio/transcriptions";
 const GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
 
-export interface GroqTranscriptionResult {
+const OPENAI_TRANSCRIPTIONS_URL =
+  "https://api.openai.com/v1/audio/transcriptions";
+const OPENAI_WHISPER_MODEL = "whisper-1";
+
+export interface WhisperTranscriptionResult {
+  provider: "groq" | "openai";
   language: string;
   fullText: string;
   durationSeconds: number;
@@ -13,19 +19,51 @@ export interface GroqTranscriptionResult {
   segments: TranscriptSegment[];
 }
 
+function getTranscriptionProvider(): {
+  provider: "groq" | "openai";
+  url: string;
+  model: string;
+  apiKey: string;
+} | null {
+  const groqKey = cleanEnv("GROQ_API_KEY");
+  if (groqKey) {
+    return {
+      provider: "groq",
+      url: GROQ_TRANSCRIPTIONS_URL,
+      model: GROQ_WHISPER_MODEL,
+      apiKey: groqKey,
+    };
+  }
+  const openaiKey = cleanEnv("OPENAI_API_KEY");
+  if (openaiKey) {
+    return {
+      provider: "openai",
+      url: OPENAI_TRANSCRIPTIONS_URL,
+      model: OPENAI_WHISPER_MODEL,
+      apiKey: openaiKey,
+    };
+  }
+  return null;
+}
+
+/**
+ * Transcribes audio via Groq (`whisper-large-v3-turbo`) when GROQ_API_KEY is set,
+ * automatically falling back to OpenAI Whisper (`whisper-1`) when OPENAI_API_KEY is set.
+ * Ignores blank or placeholder values ("none", "null", "undefined").
+ */
 export async function transcribeAudioWithGroq(params: {
   audioBuffer: Buffer;
   filename: string;
   mimeType?: string;
   language?: string;
-}): Promise<GroqTranscriptionResult> {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) {
+}): Promise<WhisperTranscriptionResult> {
+  const target = getTranscriptionProvider();
+  if (!target) {
     throw new PipelineError(
       "transcription",
-      "GROQ_API_KEY is not configured on the server.",
+      "No speech-to-text API key is configured on the server.",
       503,
-      "Set the GROQ_API_KEY environment variable (in .env, Docker -e GROQ_API_KEY=..., or your host dashboard) to enable Groq Whisper (whisper-large-v3-turbo) speech-to-text transcription."
+      "Set either GROQ_API_KEY (Groq whisper-large-v3-turbo) or OPENAI_API_KEY (OpenAI whisper-1) in your environment variables."
     );
   }
 
@@ -34,7 +72,7 @@ export async function transcribeAudioWithGroq(params: {
     type: params.mimeType || "audio/mpeg",
   });
   form.append("file", blob, params.filename || "audio.mp3");
-  form.append("model", GROQ_WHISPER_MODEL);
+  form.append("model", target.model);
   form.append("response_format", "verbose_json");
   form.append("temperature", "0");
   form.append("timestamp_granularities[]", "word");
@@ -48,10 +86,10 @@ export async function transcribeAudioWithGroq(params: {
 
   let response: Response;
   try {
-    response = await fetch(GROQ_TRANSCRIPTIONS_URL, {
+    response = await fetch(target.url, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${target.apiKey}`,
       },
       body: form,
       signal: controller.signal,
@@ -61,7 +99,7 @@ export async function transcribeAudioWithGroq(params: {
     const msg = err instanceof Error ? err.message : String(err);
     throw new PipelineError(
       "transcription",
-      "Failed to connect to Groq Speech-to-Text API.",
+      `Failed to connect to ${target.provider === "groq" ? "Groq" : "OpenAI"} Whisper API.`,
       502,
       msg
     );
@@ -71,10 +109,13 @@ export async function transcribeAudioWithGroq(params: {
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    console.error(`[scriptx:groq-whisper] HTTP ${response.status}:`, errBody.slice(0, 500));
+    console.error(
+      `[scriptx:${target.provider}-whisper] HTTP ${response.status}:`,
+      errBody.slice(0, 500)
+    );
     throw new PipelineError(
       "transcription",
-      `Groq Whisper API returned HTTP ${response.status}.`,
+      `${target.provider === "groq" ? "Groq" : "OpenAI"} Whisper API returned HTTP ${response.status}.`,
       response.status === 401 ? 401 : 502,
       errBody.slice(0, 400)
     );
@@ -97,7 +138,7 @@ export async function transcribeAudioWithGroq(params: {
     }))
     .filter((w) => w.word.length > 0);
 
-  let segments: TranscriptSegment[] = (payload.segments || [])
+  const segments: TranscriptSegment[] = (payload.segments || [])
     .map((s, idx) => ({
       id: typeof s.id === "number" ? s.id : idx,
       start: Number(Number(s.start || 0).toFixed(2)),
@@ -115,7 +156,6 @@ export async function transcribeAudioWithGroq(params: {
     );
   }
 
-  // Fallback segment builder strictly from real Whisper words if segments array was empty
   if (segments.length === 0 && words.length > 0) {
     const chunkSize = 12;
     for (let i = 0; i < words.length; i += chunkSize) {
@@ -136,6 +176,7 @@ export async function transcribeAudioWithGroq(params: {
     0;
 
   return {
+    provider: target.provider,
     language: String(payload.language || params.language || "en"),
     fullText: fullText || segments.map((s) => s.text).join(" "),
     durationSeconds: Number(derivedDuration.toFixed(2)),

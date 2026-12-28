@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1
-# Full-stack ScriptX container: Next.js 15 + Python 3 + ffmpeg + yt-dlp[default,curl-cffi]
-# Ready for local Docker (`docker compose up --build`) and free-tier Docker hosts
-# (Render, Hugging Face Spaces, Fly.io, Railway) using standard environment variables.
+# Full-stack ScriptX container: Node.js 20 (Debian Bookworm) + Python 3 venv + ffmpeg + yt-dlp[default,curl-cffi]
+# Ready for Render Free Tier, local Docker (`docker compose up --build`), and any Docker host.
 
-FROM node:22-bookworm-slim AS builder
+FROM node:20-bookworm-slim AS builder
 WORKDIR /app
 
 COPY package.json bun.lock* package-lock.json* ./
@@ -12,28 +11,43 @@ RUN npm ci || npm install
 COPY . .
 RUN npm run build
 
-FROM node:22-bookworm-slim AS runner
+FROM node:20-bookworm-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV HOSTNAME=0.0.0.0
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV PATH="/usr/local/bin:/opt/ytdlp-venv/bin:${PATH}"
 
-# Install Python 3, ffmpeg, curl (for healthcheck), and latest yt-dlp with curl_cffi
+# Install Python 3, venv, ffmpeg, curl, and yt-dlp[default,curl-cffi] in a world-readable venv
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \
-      python3-pip \
+      python3-venv \
       ffmpeg \
       curl \
       ca-certificates \
-    && python3 -m pip install --no-cache-dir --break-system-packages -U "yt-dlp[default,curl-cffi]" \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/ytdlp-venv \
+    && /opt/ytdlp-venv/bin/pip install --no-cache-dir --upgrade pip "yt-dlp[default,curl-cffi]" \
+    && ln -sf /opt/ytdlp-venv/bin/yt-dlp /usr/local/bin/yt-dlp \
+    && chmod -R a+rX /opt/ytdlp-venv
+
+# Create non-root runtime user
+RUN groupadd --system --gid 1001 nodejs \
+    && useradd --system --uid 1001 --gid nodejs --create-home nextjs
 
 # Copy standalone Next.js build + static assets + startup script
-COPY --from=builder /app/.next/standalone ./
-COPY --from=builder /app/.next/static ./.next/static
-COPY --from=builder /app/scripts ./scripts
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/scripts ./scripts
+
+USER nextjs
+
+# Fail fast at build time if the runtime user cannot run yt-dlp, ffmpeg, or import curl_cffi
+RUN yt-dlp --version \
+    && ffmpeg -version \
+    && /opt/ytdlp-venv/bin/python -c "import curl_cffi; print('curl_cffi ok')"
 
 EXPOSE 8080
 

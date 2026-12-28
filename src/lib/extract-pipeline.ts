@@ -1,3 +1,4 @@
+import { cleanEnv } from "./env";
 import { transcribeAudioWithGroq } from "./groq-transcribe";
 import {
   analyzeTranscriptWithLLM,
@@ -45,7 +46,7 @@ interface WorkerResponse {
 
 function workerHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
-  const secret = process.env.WORKER_SHARED_SECRET?.trim();
+  const secret = cleanEnv("WORKER_SHARED_SECRET");
   if (secret) {
     headers["X-Worker-Secret"] = secret;
   }
@@ -64,8 +65,11 @@ function attachSectionsToSegments(
   });
 }
 
-async function callRemoteWorkerForUrl(rawUrl: string): Promise<WorkerResponse> {
-  const workerBase = process.env.WORKER_URL!.replace(/\/+$/, "");
+async function callRemoteWorkerForUrl(
+  workerUrl: string,
+  rawUrl: string
+): Promise<WorkerResponse> {
+  const workerBase = workerUrl.replace(/\/+$/, "");
   let res: Response;
   try {
     res = await fetch(`${workerBase}/extract`, {
@@ -111,7 +115,7 @@ async function callRemoteWorkerForUrl(rawUrl: string): Promise<WorkerResponse> {
  * 1. Follow all HTTP redirects server-side & normalize TikTok/IG/YT/FB canonical video ID.
  * 2. Check strict `SHA-256(platform:video_id)` cache (returns $0 hit if cached).
  * 3. Extract real audio & metadata via local yt-dlp+ffmpeg+curl_cffi (or WORKER_URL).
- * 4. Transcribe via Groq Whisper (whisper-large-v3-turbo) with word & segment timestamps.
+ * 4. Transcribe via Groq Whisper (whisper-large-v3-turbo) or OpenAI Whisper (whisper-1) with word & segment timestamps.
  * 5. Analyze real transcript for Viral X-Ray + optional initial remixes.
  * NEVER falls back to mock or demo data.
  */
@@ -142,8 +146,12 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
   let finalVideoId: string | null = resolved.videoId;
   let finalCanonicalUrl = resolved.canonicalUrl;
 
-  if (process.env.WORKER_URL?.trim()) {
-    const workerData = await callRemoteWorkerForUrl(resolved.canonicalUrl);
+  const configuredWorkerUrl = cleanEnv("WORKER_URL");
+  if (configuredWorkerUrl && /^https?:\/\//i.test(configuredWorkerUrl)) {
+    const workerData = await callRemoteWorkerForUrl(
+      configuredWorkerUrl,
+      resolved.canonicalUrl
+    );
     title = workerData.metadata.title;
     authorHandle = workerData.metadata.author_handle || "@creator";
     durationSeconds = workerData.metadata.duration_seconds;
