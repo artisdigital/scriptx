@@ -27,6 +27,7 @@ import {
   resolveVideoUrl,
 } from "./url-resolver";
 import { extractCanonicalIdentity } from "./url-utils";
+import { isQualityStampedTranscript } from "./transcript-quality";
 
 interface WorkerResponse {
   metadata: {
@@ -138,6 +139,8 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
   if (!release) throw new PipelineError("rate_limit","Daily free run limit reached; cached public videos remain available.",429);
   try {
   // 3. Extract real audio + metadata + Whisper word-level transcription
+  let transcriptionModel: string | undefined;
+  let transcriptionQuality: ScriptXResult["transcription_quality"];
   let title: string;
   let authorHandle: string;
   let durationSeconds: number;
@@ -154,6 +157,7 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
       configuredWorkerUrl,
       resolved.canonicalUrl
     );
+    if(!isQualityStampedTranscript({full_text:workerData.full_text,words:workerData.words,segments:workerData.segments,duration_seconds:workerData.metadata.duration_seconds})) throw new PipelineError("transcription","Configured worker cannot verify transcript audio quality.",503);
     title = workerData.metadata.title;
     authorHandle = workerData.metadata.author_handle || "@creator";
     durationSeconds = workerData.metadata.duration_seconds;
@@ -205,6 +209,7 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
       audioBuffer: media.audioBuffer,
       filename: media.audioFilename,
       mimeType: media.audioMimeType,
+      audioEvidence: media.audioEvidence,
     });
 
     title = media.title;
@@ -212,6 +217,8 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
     durationSeconds =
       media.durationSeconds > 0 ? media.durationSeconds : transcription.durationSeconds;
     thumbnailUrl = media.thumbnailUrl;
+    transcriptionModel = transcription.model;
+    transcriptionQuality = transcription.quality;
     language = transcription.language;
     fullText = transcription.fullText;
     words = transcription.words;
@@ -261,6 +268,8 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
     thumbnail_url: thumbnailUrl,
     duration_seconds: durationSeconds,
     language,
+    transcription_model: transcriptionModel,
+    transcription_quality: transcriptionQuality,
     full_text: fullText,
     words,
     segments: enrichedSegments,
@@ -301,6 +310,7 @@ export async function runRealFileUploadExtraction(file: File, clientIp: string):
     audioBuffer: audio.audioBuffer,
     filename: audio.audioFilename,
     mimeType: audio.audioMimeType,
+    audioEvidence: audio.audioEvidence,
   });
 
   const { analysis } = await analyzeTranscriptWithLLM({
@@ -340,6 +350,8 @@ export async function runRealFileUploadExtraction(file: File, clientIp: string):
     author_handle: "@local_upload",
     duration_seconds: transcription.durationSeconds,
     language: transcription.language,
+    transcription_model: transcription.model,
+    transcription_quality: transcription.quality,
     full_text: transcription.fullText,
     words: transcription.words,
     segments: enrichedSegments,

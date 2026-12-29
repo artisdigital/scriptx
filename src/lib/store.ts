@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { cleanEnv } from "./env";
 import { extractCanonicalIdentity } from "./url-utils";
+import { isQualityStampedTranscript, TRANSCRIPT_QUALITY_VERSION } from "./transcript-quality";
 import type {
   BatchJob,
   HookVaultItem,
@@ -12,7 +13,7 @@ const rawLimit = Number(cleanEnv("FREE_DAILY_LIMIT") || "3");
 const FREE_DAILY_LIMIT = Number.isFinite(rawLimit) ? Math.min(3, Math.max(0, Math.floor(rawLimit))) : 3;
 
 // Bump cache schema version whenever canonical hashing changes so stale entries are flushed
-const CACHE_SCHEMA_VERSION = "v3_verified_public_identity";
+const CACHE_SCHEMA_VERSION = "v4_quality_verified_identity";
 const MAX_TRANSCRIPT_CACHE_ENTRIES = 20;
 const MAX_BATCH_JOBS = 10;
 const MAX_VAULT_ITEMS = 50;
@@ -62,6 +63,7 @@ export function sha256Hex(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+export function hashVerifiedIdentity(cacheKey:string):string { return sha256Hex(TRANSCRIPT_QUALITY_VERSION+":"+cacheKey); }
 export function newId(): string {
   return randomUUID();
 }
@@ -226,8 +228,8 @@ function isDemoOrInvalidRecord(record: {
 }
 
 function verifiedCacheIdentity(candidate: ScriptXResult, requestedHash: string): boolean {
-  if (isDemoOrInvalidRecord(candidate) || candidate.platform === "upload" || candidate.normalized_url_hash !== requestedHash || !candidate.canonical_url || !candidate.analysis?.hook || !Array.isArray(candidate.segments)) return false;
-  try { const i=extractCanonicalIdentity(candidate.canonical_url); return i.platform===candidate.platform && !!i.cacheKey && sha256Hex(i.cacheKey)===requestedHash; }
+  if (isDemoOrInvalidRecord(candidate) || candidate.platform === "upload" || candidate.normalized_url_hash !== requestedHash || !candidate.canonical_url || !candidate.analysis?.hook || !Array.isArray(candidate.segments) || !isQualityStampedTranscript(candidate)) return false;
+  try { const i=extractCanonicalIdentity(candidate.canonical_url); return i.platform===candidate.platform && !!i.cacheKey && hashVerifiedIdentity(i.cacheKey)===requestedHash; }
   catch { return false; }
 }
 
@@ -273,6 +275,8 @@ export async function getCachedTranscriptByHash(
           }
           const identity = extractCanonicalIdentity(candidate.canonical_url!);
           candidate.video_id = identity.videoId;
+          candidate.transcription_quality=candidate.segments[0]?.quality_summary;
+          candidate.transcription_model=candidate.transcription_quality?.model;
           candidate.cache_key = identity.cacheKey ?? undefined;
 
           void supabaseFetch("rpc/record_transcript_cache_hit", {

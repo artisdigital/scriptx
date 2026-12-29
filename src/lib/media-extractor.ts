@@ -9,6 +9,7 @@ import { cleanEnv } from "./env";
 import type { Platform } from "./types";
 import { PipelineError } from "./url-resolver";
 import { detectPlatform, extractCanonicalIdentity } from "./url-utils";
+import { requireAudibleAudio, type AudioEvidence } from "./transcript-quality";
 import { isProviderUsable, MAX_DURATION_SECONDS, MAX_JOB_DISK_BYTES, MAX_SOURCE_BYTES, MAX_TRANSCRIPTION_BYTES, tryMediaSlot } from "./runtime-policy";
 
 export interface RuntimeDiagnostics {
@@ -31,6 +32,7 @@ export interface ExtractedMedia {
   audioBuffer: Buffer;
   audioFilename: string;
   audioMimeType: string;
+  audioEvidence: AudioEvidence;
   videoId: string | null;
   title: string;
   authorHandle: string;
@@ -182,6 +184,49 @@ async function probeAudio(ffprobe:string,filename:string,dir:string):Promise<num
   if(duration>MAX_DURATION_SECONDS+.1)throw new PipelineError("audio_extraction","Audio exceeds the 15 minute limit.",413);
   return duration;
 }
+async function measureAudio(ffmpeg:string,ffprobe:string,filename:string,dir:string):Promise<AudioEvidence>{
+  const durationSeconds=await probeAudio(ffprobe,filename,dir);
+  const {stderr}=await runBoundedCommand(ffmpeg,["-nostdin","-hide_banner","-nostats","-i",filename,"-map","0:a:0","-af","silencedetect=noise=-45dB:d=0.35,volumedetect","-f","null","-"],30000,dir);
+  const peak=stderr.match(/max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/i);
+  if(!peak)throw new PipelineError("transcription","Could not measure the normalized audio signal.",422);
+  const silence:Array<{start:number;end:number}>=[];let start:number|null=null;
+  for(const m of stderr.matchAll(/silence_(start|end):\s*(-?\d+(?:\.\d+)?)/g)){
+    const t=Math.max(0,Math.min(durationSeconds,Number(m[2])));
+    if(m[1]==="start")start=t;
+    else if(start!==null){silence.push({start,end:t});start=null;}
+  }
+  if(start!==null)silence.push({start,end:durationSeconds});
+  const activeSeconds=Math.max(0,durationSeconds-silence.reduce((n,x)=>n+Math.max(0,x.end-x.start),0));
+  return {durationSeconds,peakDb:Number(peak[1]),silence,activeSeconds};
+}
+async function normalizeMeasured(ffmpeg:string,ffprobe:string,source:string,dir:string):Promise<{audioPath:string;evidence:AudioEvidence;channelMode:string}>{
+  async function encode(target:string,filter?:string){
+    await runBoundedCommand(ffmpeg,["-nostdin","-v","error","-n","-i",source,"-map","0:a:0","-vn","-af",filter?filter+",volume=-2dB":"volume=-2dB","-ac","1","-ar","16000","-b:a","48k",target],60000,dir);
+    return measureAudio(ffmpeg,ffprobe,target,dir);
+  }
+  let audioPath=path.join(dir,"normalized.mp3");
+  let evidence=await encode(audioPath), channelMode="mono-mix";
+  // Check individual channels if a normal downmix is mostly quiet: an antiphase
+  // stereo recording may cancel speech on mono conversion.
+  if(evidence.activeSeconds<evidence.durationSeconds*.5||evidence.peakDb<-35){
+    const {stdout}=await runBoundedCommand(ffprobe,["-v","error","-select_streams","a:0","-show_entries","stream=channels","-of","json",source],10000,dir);
+    const channels=Number(JSON.parse(stdout).streams?.[0]?.channels||1);
+    const mixed=evidence;
+    for(let c=0;c<Math.min(8,channels)&&channels>1;c++){
+      const candidate=path.join(dir,"channel-"+c+".mp3");
+      const scored=await encode(candidate,"pan=mono|c0=c"+c);
+      if(scored.activeSeconds>evidence.activeSeconds&&
+         scored.activeSeconds>=mixed.activeSeconds*1.8+.25&&
+         scored.peakDb>mixed.peakDb+6){
+        audioPath=candidate;evidence=scored;channelMode="channel-"+c;
+      }
+    }
+  }
+  requireAudibleAudio(evidence);
+  console.info("[scriptx:audio-quality]",JSON.stringify({duration_seconds:Math.round(evidence.durationSeconds*100)/100,active_seconds:Math.round(evidence.activeSeconds*100)/100,peak_db:evidence.peakDb,channel_mode:channelMode,silence_intervals:evidence.silence.length}));
+  return {audioPath,evidence,channelMode};
+}
+
 async function readAudio(file:string):Promise<Buffer>{
   const stat=await fs.stat(file);
   if(!stat.isFile()||stat.size<=0||stat.size>MAX_TRANSCRIPTION_BYTES)throw new PipelineError("audio_extraction","Audio is empty or exceeds the 24 MB transcription limit.",413);
@@ -196,21 +241,31 @@ async function writeCookies(dir:string):Promise<string|null>{
   return target;
 }
 /** Normalizes an authorized user upload locally before any transcription call. */
-export async function normalizeUploadToAudio(file:File):Promise<{audioBuffer:Buffer;audioFilename:string;audioMimeType:string;durationSeconds:number}>{
+export async function normalizeUploadToAudio(file:File):Promise<{audioBuffer:Buffer;audioFilename:string;audioMimeType:string;durationSeconds:number;audioEvidence:AudioEvidence}>{
   if(file.size===0||file.size>MAX_SOURCE_BYTES)throw new PipelineError("validation","File must be between 1 byte and 50 MB.",413);
   const diag=await getRuntimeDiagnostics();
   if(!diag.ffmpeg_path||!diag.ffprobe_path)throw new PipelineError("audio_extraction","ffmpeg and ffprobe are required.",503);
   return withMediaJob(async dir=>{
     const ext=path.extname(file.name).toLowerCase();
     if(![".mp3",".mp4",".wav",".m4a",".webm",".mov"].includes(ext))throw new PipelineError("validation","Unsupported upload type.",400);
-    const src=path.join(dir,"source"+ext),out=path.join(dir,"audio.mp3");
+    const src=path.join(dir,"source"+ext);
     try{
       await pipeline(Readable.fromWeb(file.stream() as never),createWriteStream(src,{flags:"wx",mode:0o600}));
-      const duration=await probeAudio(diag.ffprobe_path!,src,dir);
-      await runBoundedCommand(diag.ffmpeg_path!,["-nostdin","-v","error","-n","-i",src,"-map","0:a:0","-vn","-ac","1","-ar","16000","-b:a","48k",out],60000,dir);
-      return {audioBuffer:await readAudio(out),audioFilename:"audio.mp3",audioMimeType:"audio/mpeg",durationSeconds:duration};
+      await probeAudio(diag.ffprobe_path!,src,dir);
+      const normalized=await normalizeMeasured(diag.ffmpeg_path!,diag.ffprobe_path!,src,dir);
+      return {audioBuffer:await readAudio(normalized.audioPath),audioFilename:"audio.mp3",audioMimeType:"audio/mpeg",durationSeconds:normalized.evidence.durationSeconds,audioEvidence:normalized.evidence};
     } catch(e){throw extractionError(e);}
   });
+}
+export function mediaFormatSelector(platform:Exclude<Platform,"upload">):string {
+  // TikTok can publish a separate soundtrack whose duration exceeds the video.
+  // Only select audio attached to the actual muxed clip, never separate music.
+  return platform==="tiktok" ? "best[width<=720][vcodec!=none][acodec!=none]/best[height<=720][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]" : "bestaudio/best";
+}
+export function verifyMediaDuration(metadataDuration:unknown, measuredSeconds:number):void {
+  const expected=Number(metadataDuration);
+  if(!Number.isFinite(expected)||expected<=0||!Number.isFinite(measuredSeconds)||measuredSeconds<=0||Math.abs(expected-measuredSeconds)>Math.max(2,expected*.05))
+    throw new PipelineError("audio_extraction","Audio duration does not match the selected video. No transcription was attempted.",422,"Selected media metadata and decoded audio duration must agree; a separate soundtrack may have been returned.");
 }
 export async function extractAudioAndMetadataWithYtDlp(params:{targetUrl:string;platform:Exclude<Platform,"upload">;expectedVideoId?:string|null}):Promise<ExtractedMedia>{
   if(detectPlatform(params.targetUrl)!==params.platform)throw new PipelineError("validation","Unsupported media source.",400);
@@ -222,17 +277,22 @@ export async function extractAudioAndMetadataWithYtDlp(params:{targetUrl:string;
       const cookies=await writeCookies(dir);
       const args=["--ignore-config","--no-cache-dir","--no-playlist","--no-progress","--no-warnings","--no-continue",
         "--js-runtimes","node","--socket-timeout","15","--retries","1","--fragment-retries","1","--concurrent-fragments","1",
-        "--max-filesize","50M","--match-filters","!is_live & duration <=? 900","--write-info-json","-f","bestaudio/best",
-        "-o",path.join(dir,"audio.%(ext)s"),"--ffmpeg-location",diag.ffmpeg_path!,"-x","--audio-format","mp3","--audio-quality","48K","--postprocessor-args","ExtractAudio+ffmpeg_o:-ac 1 -ar 16000 -b:a 48k"];
+        "--max-filesize","50M","--match-filters","!is_live & duration <=? 900","--write-info-json","-f",mediaFormatSelector(params.platform),
+        "-o",path.join(dir,"audio.%(ext)s"),"--ffmpeg-location",diag.ffmpeg_path!,"-x","--audio-format","mp3","--audio-quality","128K"];
       const proxy=cleanEnv("PROXY_URL");if(proxy)args.push("--proxy",proxy);
       if(cookies)args.push("--cookies",cookies);
       args.push("--",params.targetUrl);
       await runBoundedCommand(diag.yt_dlp_path!,args,100000,dir);
-      const duration=await probeAudio(diag.ffprobe_path!,media,dir);
-      const audioBuffer=await readAudio(media);
+      const extractedDuration=await probeAudio(diag.ffprobe_path!,media,dir);
       const stat=await fs.stat(infoFile);
       if(stat.size>1024*1024)throw new PipelineError("audio_extraction","Media metadata exceeds its safe limit.",422);
       const info=JSON.parse(await fs.readFile(infoFile,"utf8")) as Record<string,unknown>;
+      verifyMediaDuration(info.duration,extractedDuration);
+      const normalized=await normalizeMeasured(diag.ffmpeg_path!,diag.ffprobe_path!,media,dir);
+      const duration=normalized.evidence.durationSeconds;
+      verifyMediaDuration(info.duration,duration);
+      const audioBuffer=await readAudio(normalized.audioPath);
+      console.info("[scriptx:media-duration]",JSON.stringify({platform:params.platform,metadata_seconds:info.duration,extracted_seconds:extractedDuration,normalized_seconds:duration}));
       const id=String(info.id||"").trim()||null;
       if(params.expectedVideoId&&id!==params.expectedVideoId)throw new PipelineError("audio_extraction","Extractor returned a different video identity.",422);
       const reportedUrl=String(info.webpage_url||params.targetUrl);
@@ -240,7 +300,7 @@ export async function extractAudioAndMetadataWithYtDlp(params:{targetUrl:string;
       const identity=extractCanonicalIdentity(reportedUrl);
       if(identity.videoId&&id&&identity.videoId!==id)throw new PipelineError("audio_extraction","Extractor metadata identities do not match.",422);
       const raw=String(info.uploader_id||info.channel_id||info.uploader||info.creator||info.channel||"creator");
-      return {audioBuffer,audioFilename:"audio.mp3",audioMimeType:"audio/mpeg",videoId:id,title:String(info.title||info.fulltitle||"Video").slice(0,180),
+      return {audioBuffer,audioFilename:"audio.mp3",audioMimeType:"audio/mpeg",audioEvidence:normalized.evidence,videoId:id,title:String(info.title||info.fulltitle||"Video").slice(0,180),
         authorHandle:("@"+raw.replace(/^@+/,"")).slice(0,64),durationSeconds:duration,thumbnailUrl:typeof info.thumbnail==="string"?info.thumbnail:null,
         webpageUrl:identity.canonicalUrl,platform:params.platform};
     }catch(e){throw extractionError(e);}

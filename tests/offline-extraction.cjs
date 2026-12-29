@@ -35,7 +35,7 @@ global.fetch=async (url, options={})=>{
     assert.equal(options.body.get("model"),"whisper-large-v3-turbo");
     const f=options.body.get("file"); assert.equal(f.type,"audio/mpeg"); assert(f.size>500 && f.size<24*1024*1024);
     if(groqStatus!==200) return new Response("synthetic test rate limit",{status:groqStatus});
-    return Response.json({text:owned.text,language:"en",duration:owned.duration,words:owned.segments.flatMap(s=>s.words),segments:owned.segments.map((s,i)=>({...s,id:i}))});
+    return Response.json({text:owned.text,language:"en",duration:owned.duration,words:owned.segments.flatMap(s=>s.words),segments:owned.segments.map((s,i)=>({...s,id:i,no_speech_prob:0.05,avg_logprob:-0.25,compression_ratio:1.1}))});
   }
   // Deliberately exercise deterministic transcript-based analysis fallback.
   if(target === "https://api.groq.com/openai/v1/chat/completions") return new Response("synthetic 429",{status:429});

@@ -1,4 +1,4 @@
-import { sha256Hex } from "./store";
+import { hashVerifiedIdentity } from "./store";
 import type { PipelineStage, Platform } from "./types";
 import {
   detectPlatform,
@@ -166,7 +166,7 @@ export async function resolveVideoUrl(rawUrl: string): Promise<ResolvedVideoUrl>
   // If the short URL redirected to a login wall or generic homepage without a video ID,
   // still pass `resolvedUrl` to yt-dlp (which can often follow JS/meta redirects with
   // --impersonate chrome) and let yt-dlp return the canonical video ID before caching!
-  const normalizedUrlHash = identity.cacheKey ? sha256Hex(identity.cacheKey) : null;
+  const normalizedUrlHash = identity.cacheKey ? hashVerifiedIdentity(identity.cacheKey) : null;
 
   return {
     originalUrl: trimmed,
@@ -187,6 +187,6 @@ export function buildStrictCacheHash(
   const cacheKey = `${platform}:${cleanId}`;
   return {
     cacheKey,
-    normalizedUrlHash: sha256Hex(cacheKey),
+    normalizedUrlHash: hashVerifiedIdentity(cacheKey),
   };
 }

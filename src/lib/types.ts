@@ -25,12 +25,26 @@ export interface WordTimestamp {
   end: number;
 }
 
+export interface TranscriptQualitySummary {
+  version: "quality-v1";
+  model: string;
+  duration_seconds: number;
+  active_seconds: number;
+  peak_db: number;
+  silence_intervals: number;
+  segment_count: number;
+  word_count: number;
+  confidence: Record<string,{min:number;mean:number;max:number} | null>;
+}
+
 export interface TranscriptSegment {
   id: number;
   start: number;
   end: number;
   text: string;
   section?: SectionLabel;
+  quality_version?: "quality-v1";
+  quality_summary?: TranscriptQualitySummary;
 }
 
 export interface HookAnalysis {
@@ -91,6 +105,8 @@ export interface ScriptXResult {
   thumbnail_url?: string | null;
   duration_seconds: number;
   language: string;
+  transcription_model?: string;
+  transcription_quality?: TranscriptQualitySummary;
   full_text: string;
   words: WordTimestamp[];
   segments: TranscriptSegment[];
