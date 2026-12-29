@@ -10,6 +10,7 @@ import {
 } from "@/lib/store";
 import type { ApiErrorPayload, PipelineStage } from "@/lib/types";
 import { PipelineError } from "@/lib/url-resolver";
+import { isFounderRequest } from "@/lib/founder-auth";
 import { takePipelineSlot } from "@/lib/runtime-policy";
 
 const ALLOWED_EXTENSIONS = new Set([".mp3", ".mp4", ".wav", ".m4a", ".webm", ".mov", ".aac", ".ogg", ".flac"]);
@@ -33,12 +34,14 @@ function errorResponse(
 
 export async function GET(request: Request) {
   const ip = extractClientIp(request);
-  const rateLimit = await getIpRateLimitStatus(ip);
+  const founder=isFounderRequest(request);
+  const rateLimit = await getIpRateLimitStatus(ip,founder);
   return NextResponse.json({ rate_limit: rateLimit });
 }
 
 export async function POST(request: Request) {
   const ip = extractClientIp(request);
+  const founder=isFounderRequest(request);
   const contentType = request.headers.get("content-type") || "";
 
   let releaseUpload:(()=>void)|null=null;
@@ -77,8 +80,8 @@ export async function POST(request: Request) {
         );
       }
 
-      const { result } = await runRealFileUploadExtraction(file, ip, true);
-      const updatedLimit = await getIpRateLimitStatus(ip);
+      const { result } = await runRealFileUploadExtraction(file, ip, true,founder);
+      const updatedLimit = await getIpRateLimitStatus(ip,founder);
 
       return NextResponse.json({
         ...result,
@@ -103,7 +106,7 @@ export async function POST(request: Request) {
           400
         );
       }
-      const rateLimit = await getIpRateLimitStatus(ip);
+      const rateLimit = await getIpRateLimitStatus(ip,founder);
       return NextResponse.json({
         ...demo,
         rate_limit: rateLimit,
@@ -120,8 +123,8 @@ export async function POST(request: Request) {
     }
 
     // Pipeline reserves uncached runs and increments only after success.
-    const { result, wasCached } = await runRealUrlExtraction(rawUrl, ip);
-    const currentLimit = await getIpRateLimitStatus(ip);
+    const { result, wasCached } = await runRealUrlExtraction(rawUrl, ip,founder);
+    const currentLimit = await getIpRateLimitStatus(ip,founder);
     const updatedLimit = wasCached ? { ...currentLimit, cached_bypass: true } : currentLimit;
 
     return NextResponse.json({
@@ -129,7 +132,7 @@ export async function POST(request: Request) {
       rate_limit: updatedLimit,
     });
   } catch (err) {
-    const currentLimit = await getIpRateLimitStatus(ip);
+    const currentLimit = await getIpRateLimitStatus(ip,founder);
     if (err instanceof PipelineError) {
       return errorResponse(
         err.stage,

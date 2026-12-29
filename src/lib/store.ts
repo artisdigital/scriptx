@@ -9,8 +9,9 @@ import type {
   ScriptXResult,
 } from "./types";
 
-const rawLimit = Number(cleanEnv("FREE_DAILY_LIMIT") || "3");
-const FREE_DAILY_LIMIT = Number.isFinite(rawLimit) ? Math.min(3, Math.max(0, Math.floor(rawLimit))) : 3;
+const rawLimit = Number(cleanEnv("SCRIPTX_DAILY_FREE_LIMIT") ?? cleanEnv("FREE_DAILY_LIMIT") ?? "3");
+const FREE_DAILY_LIMIT = Number.isInteger(rawLimit)&&rawLimit>=0 ? Math.min(1000,rawLimit) : 3;
+export function unlimitedMode(){return FREE_DAILY_LIMIT===0;}
 
 // Bump cache schema version whenever canonical hashing changes so stale entries are flushed
 const CACHE_SCHEMA_VERSION = "v4_quality_verified_identity";
@@ -98,7 +99,15 @@ export function extractClientIp(request: Request): string {
   return request.headers.get("x-real-ip") || "127.0.0.1";
 }
 
-export async function getIpRateLimitStatus(ip: string): Promise<RateLimitInfo> {
+function unlimitedStatus(ip:string,consume=false,founder=false):RateLimitInfo {
+  const today=new Date().toISOString().slice(0,10),key=sha256Hex(ip)+":"+today,m=getMemoryStore().ipUsage;
+  for(const existing of m.keys())if(!existing.endsWith(":"+today))m.delete(existing);
+  let used=m.get(key)||0;
+  if(consume){used++;m.set(key,used);while(m.size>1024){const oldest=m.keys().next().value;if(!oldest)break;m.delete(oldest);}}
+  return {limit:0,used,remaining:0,unlimited:true,founder};
+}
+export async function getIpRateLimitStatus(ip: string, founder=false): Promise<RateLimitInfo> {
+  if(unlimitedMode()||founder)return unlimitedStatus(ip,false,founder);
   const today = new Date().toISOString().slice(0, 10);
   const ipHash = sha256Hex(ip);
 
@@ -136,7 +145,8 @@ export async function getIpRateLimitStatus(ip: string): Promise<RateLimitInfo> {
  * Non-destructive check before extraction starts. Does NOT decrement quota so failed
  * extractions never burn the user's daily free runs.
  */
-export async function reserveIpDailyRun(ip:string):Promise<(() => void)|null> {
+export async function reserveIpDailyRun(ip:string,founder=false):Promise<(() => void)|null> {
+  if(unlimitedMode()||founder)return ()=>{};
   const info = await getIpRateLimitStatus(ip);
   const key = sha256Hex(ip)+":"+new Date().toISOString().slice(0,10);
   const pending = getMemoryStore().pendingRuns;
@@ -147,13 +157,13 @@ export async function reserveIpDailyRun(ip:string):Promise<(() => void)|null> {
   return ()=>{if(released)return;released=true;const n=(pending.get(key)||1)-1;if(n<=0)pending.delete(key);else pending.set(key,n);};
 }
 
-export async function checkIpDailyRunAvailable(ip: string): Promise<{
+export async function checkIpDailyRunAvailable(ip: string, founder=false): Promise<{
   allowed: boolean;
   rateLimit: RateLimitInfo;
 }> {
-  const rateLimit = await getIpRateLimitStatus(ip);
+  const rateLimit = await getIpRateLimitStatus(ip,founder);
   return {
-    allowed: rateLimit.remaining > (getMemoryStore().pendingRuns.get(sha256Hex(ip)+":"+new Date().toISOString().slice(0,10))||0),
+    allowed: Boolean(rateLimit.unlimited)||rateLimit.remaining > (getMemoryStore().pendingRuns.get(sha256Hex(ip)+":"+new Date().toISOString().slice(0,10))||0),
     rateLimit,
   };
 }
@@ -161,7 +171,8 @@ export async function checkIpDailyRunAvailable(ip: string): Promise<{
 /**
  * Decrement daily free run quota ONLY after a real extraction + transcription succeeds.
  */
-export async function recordSuccessfulIpDailyRun(ip: string): Promise<RateLimitInfo> {
+export async function recordSuccessfulIpDailyRun(ip: string, founder=false): Promise<RateLimitInfo> {
+  if(unlimitedMode()||founder)return unlimitedStatus(ip,true,founder);
   const ipHash = sha256Hex(ip);
 
   if (isSupabaseConfigured()) {

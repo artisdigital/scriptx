@@ -9,7 +9,7 @@ export function isProviderUsable(provider: "groq" | "openai"): boolean {
 }
 export const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
-export const MAX_DURATION_SECONDS = 15 * 60;
+export const MAX_DURATION_SECONDS = 20 * 60;
 export const MAX_JOB_DISK_BYTES = 90 * 1024 * 1024;
 
 /** Only one active extraction per small instance. No queue retaining heavyweight uploads. */

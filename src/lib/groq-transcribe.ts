@@ -2,6 +2,7 @@ import { cleanEnv } from "./env";
 import { isProviderUsable, MAX_TRANSCRIPTION_BYTES } from "./runtime-policy";
 import type { TranscriptSegment, WordTimestamp, TranscriptQualitySummary } from "./types";
 import { PipelineError } from "./url-resolver";
+import { consumeSpeechBudget } from "./speech-budget";
 import { requireAudibleAudio, verifyProviderTranscript, newWordTimingDiagnostics, type AudioEvidence, type ProviderWord, type ProviderSegment } from "./transcript-quality";
 
 const GROQ_TRANSCRIPTIONS_URL =
@@ -50,6 +51,18 @@ function getTranscriptionProvider(): {
   return null;
 }
 
+export function providerRetryAfter(response:Response):string {
+  const raw=response.headers.get("retry-after")?.trim();
+  let wait="";
+  if(raw&&raw.length<=32&&/^\d+(?:\.\d+)?$/.test(raw)&&Number.isFinite(Number(raw)))wait="Retry-After "+Math.ceil(Number(raw))+" seconds";
+  else if(raw){const time=Date.parse(raw);if(Number.isFinite(time))wait="Retry-After "+new Date(time).toISOString();}
+  const reset=response.headers.get("x-ratelimit-reset-requests")?.trim();
+  const tokenReset=response.headers.get("x-ratelimit-reset-tokens")?.trim();
+  const safeReset=(x:string|undefined)=>x&&x.length<=64&&/^\d+(?:\.\d+)?(?:ms|s|m|h|d)(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))*$/i.test(x)?x:null;
+  const notes=[wait,safeReset(reset)?"request reset "+reset:"",safeReset(tokenReset)?"token reset "+tokenReset:""].filter(Boolean);
+  return notes.length?notes.join("; "):"provider supplied no retry-after/reset value; retry later";
+}
+
 /** Groq verbose_json with calibrated fallback. No provider fallback on HTTP errors. */
 export async function transcribeAudioWithGroq(params: {
   audioBuffer: Buffer;
@@ -57,6 +70,7 @@ export async function transcribeAudioWithGroq(params: {
   mimeType?: string;
   language?: string;
   audioEvidence: AudioEvidence;
+  speechBudgetReservation?:string;
 }): Promise<WhisperTranscriptionResult> {
   if (params.audioBuffer.length === 0 || params.audioBuffer.length > MAX_TRANSCRIPTION_BYTES)
     throw new PipelineError("transcription", "Normalized audio is empty or exceeds 24 MB.", 413);
@@ -64,7 +78,9 @@ export async function transcribeAudioWithGroq(params: {
   const target = getTranscriptionProvider();
   if (!target) throw new PipelineError("transcription","Live transcription is disabled or its provider key is missing.",503);
   const models = target.provider === "groq" ? [GROQ_WHISPER_MODEL,"whisper-large-v3"] : [target.model];
+  const rateNotes:string[]=[];
   for (const model of models) {
+    if(target.provider==="groq"){try{consumeSpeechBudget(model,params.audioEvidence.durationSeconds,params.speechBudgetReservation);}catch(e){if(!(e instanceof PipelineError)||e.statusCode!==429)throw e;rateNotes.push(model+": local conservative free-model budget reached; provider was not contacted");if(model===GROQ_WHISPER_MODEL)continue;throw new PipelineError("rate_limit","Groq free audio budget reached. Retry later.",429,rateNotes.join(" | "));}}
     const form = new FormData();
     form.append("file", new Blob([new Uint8Array(params.audioBuffer)], {type:params.mimeType||"audio/mpeg"}),params.filename || "audio.mp3");
     form.append("model",model);
@@ -78,8 +94,10 @@ export async function transcribeAudioWithGroq(params: {
     try { response=await fetch(target.url,{method:"POST",headers:{Authorization:`Bearer ${target.apiKey}`},body:form,signal,cache:"no-store"}); }
     catch {throw new PipelineError("transcription",signal.aborted?"Transcription timed out.":"Could not reach the configured transcription provider.",signal.aborted?504:502);}
     if(!response.ok){
+      const retryNote=response.status===429?providerRetryAfter(response):"";
       await response.body?.cancel().catch(()=>{});
-      console.error("[scriptx:transcription] provider HTTP",response.status,"model",model);
+      console.error("[scriptx:transcription] provider HTTP",response.status,"model",model,retryNote);
+      if(response.status===429&&target.provider==="groq"){rateNotes.push(model+": "+retryNote);if(model===GROQ_WHISPER_MODEL)continue;throw new PipelineError("rate_limit","Groq free transcription rate limited. Retry later.",429,rateNotes.join(" | "));}
       throw new PipelineError("transcription",`${target.provider} Whisper API returned HTTP ${response.status}.`,response.status===401?401:response.status===429?429:502);
     }
     const payload=await response.json() as {language?:string;duration?:number;text?:string;words?:ProviderWord[];segments?:ProviderSegment[]};
@@ -105,7 +123,7 @@ export async function transcribeAudioWithGroq(params: {
     }catch(err){
       logQuality("rejected",err instanceof PipelineError?err.details:"invalid response");
       // One alternate Groq model only when an actual nonempty output fails quality.
-      // No retry on silence, empty response, missing diagnostics, auth or rate limit.
+      // No retry on silence, empty response, missing diagnostics or auth. HTTP429 may switch models once above.
       const retryable=err instanceof PipelineError && !!payload.text?.trim() && !!payload.words?.length && !!payload.segments?.length &&
         !/omitted|required|No timestamped|No reliably audible/i.test(err.details||"");
       if(model===GROQ_WHISPER_MODEL&&retryable)continue;

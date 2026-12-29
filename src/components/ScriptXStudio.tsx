@@ -64,6 +64,8 @@ export function ScriptXStudio({
     remaining: 3,
   });
   const [dragActive, setDragActive] = useState(false);
+  const [longAvailable,setLongAvailable]=useState(false);
+  const [longMode,setLongMode]=useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -79,6 +81,49 @@ export function ScriptXStudio({
       }
     })();
   }, []);
+
+  useEffect(()=>{void fetch("/api/jobs",{cache:"no-store"}).then(r=>r.json()).then(d=>setLongAvailable(d.enabled===true)).catch(()=>{});},[]);
+
+  const [founderEnabled,setFounderEnabled]=useState(false);
+  const [founderAuthenticated,setFounderAuthenticated]=useState(false);
+  const [founderPasscode,setFounderPasscode]=useState("");
+  const [founderError,setFounderError]=useState("");
+  useEffect(()=>{void fetch("/api/founder",{cache:"no-store"}).then(r=>r.json()).then(d=>{setFounderEnabled(d.enabled===true);setFounderAuthenticated(d.authenticated===true);}).catch(()=>{});},[]);
+  const founderAction=async(signOut=false)=>{
+    const passcode=founderPasscode;setFounderPasscode("");setFounderError("");
+    try{
+      const res=await fetch("/api/founder",signOut?{method:"DELETE"}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({passcode})});
+      const d=await res.json();if(!res.ok)throw Error(d.error||"Founder sign-in unavailable.");
+      setFounderAuthenticated(d.authenticated===true);
+      const quota=await fetch("/api/extract",{cache:"no-store"}).then(r=>r.json());
+      if(quota.rate_limit)setRateLimit(quota.rate_limit);
+    }catch(e){setFounderError(e instanceof Error?e.message:"Founder sign-in unavailable.");}
+  };
+
+  const runLongRequest = async (source:File|string) => {
+    setLoading(true);setError(null);setLoadingStage("Preparing private long-file job...");
+    try{
+      const isFile=typeof source!=="string";
+      const res=await fetch("/api/jobs",{method:"POST",headers:isFile?{"Content-Type":"application/octet-stream","X-File-Name":encodeURIComponent(source.name)}:{"Content-Type":"application/json"},body:isFile?source:JSON.stringify({url:source})});
+      const accepted=await res.json();
+      if(!res.ok||!accepted?.job?.id||!accepted?.access_token)throw Error(accepted?.error||"Long job was not accepted.");
+      const id:string=accepted.job.id,token:string=accepted.access_token;
+      for(let i=0;i<900;i++){
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        const poll=await fetch("/api/jobs/"+encodeURIComponent(id),{headers:{"X-Job-Token":token},cache:"no-store"});
+        const data=await poll.json();if(!poll.ok||!data.job)throw Error(data.error||"Long job unavailable.");
+        const job=data.job;setLoadingStage(job.stage+(job.chunks_total?" ("+job.chunks_completed+"/"+job.chunks_total+")":""));
+        if(job.status==="failed")throw Error(job.error||"Long job failed without a partial result.");
+        if(job.status==="completed"&&job.result){
+          setResult(job.result);if(job.result.rate_limit)setRateLimit(job.result.rate_limit);
+          return;
+        }
+      }
+      throw Error("Long job polling expired. Free hosting may restart; no partial result is shown.");
+    }catch(e){setError({error:e instanceof Error?e.message:"Long job failed.",stage:"transcription"});}
+    finally{setLoading(false);}
+  };
+
 
   const runExtractionRequest = async (
     payload: { url: string } | { demoId: string },
@@ -141,6 +186,7 @@ export function ScriptXStudio({
   };
 
   const handleFileUpload = async (file: File) => {
+    if(longAvailable&&(longMode||file.size>20*1024*1024)){await runLongRequest(file);return;}
     setLoading(true);
     setError(null);
     setLoadingStage(`Uploading ${file.name} & transcribing word timestamps...`);
@@ -196,6 +242,7 @@ export function ScriptXStudio({
       });
       return;
     }
+    if(longAvailable&&longMode){void runLongRequest(trimmed);return;}
     void runExtractionRequest(
       { url: trimmed },
       "Resolving redirects & checking canonical cache..."
@@ -263,6 +310,8 @@ export function ScriptXStudio({
           </div>
         </form>
 
+        {longAvailable&&<label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={longMode} onChange={e=>setLongMode(e.target.checked)} disabled={loading}/> Long-file async mode (local upload or direct HTTPS file only; 20 minutes / 50 MB, keep this tab open)</label>}
+        {founderEnabled&&<div className="flex items-center gap-2 text-xs text-zinc-400 flex-wrap">{founderAuthenticated?<button type="button" onClick={()=>void founderAction(true)}>Founder sign out</button>:<><input type="password" aria-label="Founder passcode" autoComplete="current-password" value={founderPasscode} onChange={e=>setFounderPasscode(e.target.value)} placeholder="Founder passcode" className="rounded-md bg-zinc-900 px-2 py-1"/><button type="button" disabled={!founderPasscode} onClick={()=>void founderAction()}>Founder sign in</button></>}{founderError&&<span role="alert">{founderError}</span>}</div>}
         {/* Free Run Quota + Explicit Instant Demo Buttons */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-1">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -289,7 +338,7 @@ export function ScriptXStudio({
           <div className="flex items-center gap-2 text-xs font-mono text-zinc-400 shrink-0">
             <span className="w-2 h-2 rounded-full bg-emerald-400" />
             <span>
-              {rateLimit.remaining}/{rateLimit.limit} free runs left today
+              {rateLimit.unlimited?(rateLimit.founder?"Founder Mode • Unlimited":"Unlimited • Groq limits apply"):`${rateLimit.remaining}/${rateLimit.limit} free runs left today`}
             </span>
           </div>
         </div>

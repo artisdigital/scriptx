@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isFounderRequest } from "@/lib/founder-auth";
 import { runRealUrlExtraction } from "@/lib/extract-pipeline";
 import { extractClientIp, listBatchJobs, newId, saveBatchJob, publicBatchJob } from "@/lib/store";
 import type { BatchItem, BatchJob } from "@/lib/types";
@@ -8,7 +9,7 @@ import { detectPlatform, extractCanonicalIdentity } from "@/lib/url-utils";
 const MAX_BATCH_URLS = 25;
 const MAX_CONCURRENCY = 1;
 
-async function processBatchQueue(job: BatchJob, ip: string): Promise<void> {
+async function processBatchQueue(job: BatchJob, ip: string,founder=false): Promise<void> {
   job.status = "processing";
   saveBatchJob({ ...job, items: [...job.items] });
 
@@ -24,7 +25,7 @@ async function processBatchQueue(job: BatchJob, ip: string): Promise<void> {
       saveBatchJob({ ...job, items: [...job.items] });
 
       try {
-        const { result, wasCached } = await runRealUrlExtraction(item.source_url, ip);
+        const { result, wasCached } = await runRealUrlExtraction(item.source_url, ip,founder);
         item.status = "completed";
         item.was_cached = wasCached;
         item.platform = result.platform;
@@ -121,7 +122,7 @@ export async function POST(request: Request) {
 
     if(listBatchJobs().some(j=>j.status==="queued"||j.status==="processing"))return NextResponse.json({error:"A batch job is already running."},{status:503});
     saveBatchJob(job);
-    void processBatchQueue(job, extractClientIp(request));
+    void processBatchQueue(job, extractClientIp(request),isFounderRequest(request));
 
     return NextResponse.json({job:publicBatchJob(job),access_token:job.access_token},{status:202});
   } catch (err) {

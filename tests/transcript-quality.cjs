@@ -67,8 +67,9 @@ global.fetch=async(url,init)=>{assert.equal(String(url),"https://api.groq.com/op
  console.log("PASS turbo low-confidence rejects; one and only one Groq large-v3 retry passes actual owned speech transcript.");
  responses=[bad,bad];calls=[];await assert.rejects(()=>speech.transcribeAudioWithGroq(params),/could not be verified/);assert.equal(calls.length,2);
  responses=[{text:"",segments:[],words:[],duration:actual.durationSeconds}];calls=[];await assert.rejects(()=>speech.transcribeAudioWithGroq(params),/could not be verified/);assert.equal(calls.length,1);
- responses=[new Response("synthetic 429",{status:429})];calls=[];await assert.rejects(()=>speech.transcribeAudioWithGroq(params),e=>e.statusCode===429);assert.equal(calls.length,1);
- console.log("PASS both models failing returns error; empty and HTTP429 never retry; no paid-provider call.");
+ responses=[new Response("synthetic 429",{status:429,headers:{"Retry-After":"12"}}),good];calls=[];const alternate=await speech.transcribeAudioWithGroq(params);assert.equal(alternate.model,"whisper-large-v3");assert.deepEqual(calls,["whisper-large-v3-turbo","whisper-large-v3"]);
+ responses=[new Response("synthetic 429",{status:429,headers:{"Retry-After":"12"}}),new Response("synthetic 429",{status:429,headers:{"Retry-After":"24"}})];calls=[];await assert.rejects(()=>speech.transcribeAudioWithGroq(params),e=>e.statusCode===429&&e.details.includes("12 seconds")&&e.details.includes("24 seconds"));assert.equal(calls.length,2);
+ console.log("PASS both models failing returns error; empty no retry; turbo 429 switches once, both 429 show real reset details; no paid-provider call.");
  const ident=await urls.resolveVideoUrl("https://www.tiktok.com/@kenclipthat/video/7724512903306562829");
  assert.notEqual(ident.normalizedUrlHash,store.sha256Hex(ident.cacheKey));
  assert.equal(store.hashVerifiedIdentity(ident.cacheKey),ident.normalizedUrlHash);

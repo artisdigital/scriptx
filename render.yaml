@@ -16,6 +16,10 @@ services:
         value: "0.0.0.0"
       - key: FREE_DAILY_LIMIT
         value: "3"
+      - key: SCRIPTX_DAILY_FREE_LIMIT
+        value: "0"
+      - key: SCRIPTX_ENABLE_LONG_JOBS
+        value: "true"
       - key: SCRIPTX_ENABLE_GROQ
         value: "true"
       - key: SCRIPTX_ENABLE_OPENAI

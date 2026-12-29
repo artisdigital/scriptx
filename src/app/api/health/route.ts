@@ -73,6 +73,11 @@ export function GET(request: Request) {
     live_provider_enabled: hasTranscriptionKey,
     groq_enabled: isProviderEnabled("groq"),
     openai_enabled: isProviderEnabled("openai"),
+    artificial_daily_limit_unlimited: (cleanEnv("SCRIPTX_DAILY_FREE_LIMIT")??cleanEnv("FREE_DAILY_LIMIT"))==="0",
+    long_jobs_enabled: cleanEnv("SCRIPTX_ENABLE_LONG_JOBS")==="true"&&isProviderUsable("groq")&&!isProviderUsable("openai"),
+    long_jobs_max_duration_seconds:1200,
+    long_jobs_max_source_bytes:50*1024*1024,
+    long_jobs_persistence:"ephemeral",
     timestamp: new Date().toISOString(),
   }, { headers: { "Cache-Control": "no-store" } });
 }

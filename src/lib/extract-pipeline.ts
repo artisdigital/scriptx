@@ -117,11 +117,11 @@ async function callRemoteWorkerForUrl(
  * 5. Analyze real transcript for Viral X-Ray + optional initial remixes.
  * NEVER falls back to mock or demo data.
  */
-export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Promise<{
+export async function runRealUrlExtraction(rawUrl: string, clientIp: string, founder=false): Promise<{
   result: ScriptXResult;
   wasCached: boolean;
 }> {
-  if(detectPlatform(rawUrl)==="direct")return runPrivateAudioExtraction(()=>normalizeDirectUrlToAudio(rawUrl),clientIp,"direct","Public media file");
+  if(detectPlatform(rawUrl)==="direct")return runPrivateAudioExtraction(()=>normalizeDirectUrlToAudio(rawUrl),clientIp,"direct","Public media file",false,founder);
   const releasePipeline=takePipelineSlot();
   if(!releasePipeline)throw new PipelineError("audio_extraction","Extractor busy. Retry when the current job finishes.",503);
   let release: (()=>void)|null=null;
@@ -140,7 +140,7 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
   const configuredWorkerUrl = cleanEnv("WORKER_URL");
   const remoteEnabled = false; // External workers require the same verified egress guard before enablement.
   if (!isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503,"Owner must enable an approved provider explicitly; paid fallback is off.");
-  release=await reserveIpDailyRun(clientIp);
+  release=await reserveIpDailyRun(clientIp,founder);
   if(!release)throw new PipelineError("rate_limit","Daily free run limit reached; cached public videos remain available.",429);
   // 3. Extract real audio + metadata + Whisper word-level transcription
   let transcriptionModel: string | undefined;
@@ -289,12 +289,12 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
     await saveTranscriptToCache(result);
   }
 
-  await recordSuccessfulIpDailyRun(clientIp);
+  await recordSuccessfulIpDailyRun(clientIp,founder);
   return { result, wasCached: false };
   } finally { release?.(); releasePipeline(); }
 }
 
-async function runPrivateAudioExtraction(normalize:()=>ReturnType<typeof normalizeUploadToAudio>, clientIp:string, kind:"upload"|"direct", cleanTitle:string, slotHeld=false): Promise<{
+async function runPrivateAudioExtraction(normalize:()=>ReturnType<typeof normalizeUploadToAudio>, clientIp:string, kind:"upload"|"direct", cleanTitle:string, slotHeld=false,founder=false): Promise<{
   result: ScriptXResult;
   wasCached: boolean;
 }> {
@@ -303,7 +303,7 @@ async function runPrivateAudioExtraction(normalize:()=>ReturnType<typeof normali
   if(!releasePipeline)throw new PipelineError("audio_extraction","Extractor busy. Retry when the current job finishes.",503);
   let release:(()=>void)|null=null;
   try {
-  release=await reserveIpDailyRun(clientIp);
+  release=await reserveIpDailyRun(clientIp,founder);
   if(!release)throw new PipelineError("rate_limit","Daily free run limit reached.",429);
   // Private uploads/direct signed files are not cached or persisted in shared records.
   const audio=await normalize();
@@ -365,12 +365,12 @@ async function runPrivateAudioExtraction(normalize:()=>ReturnType<typeof normali
     created_at: new Date().toISOString(),
   };
 
-  await recordSuccessfulIpDailyRun(clientIp);
+  await recordSuccessfulIpDailyRun(clientIp,founder);
   return { result, wasCached: false };
   } finally { release?.(); releasePipeline(); }
 }
 
-export async function runRealFileUploadExtraction(file:File,clientIp:string,slotHeld=false){
+export async function runRealFileUploadExtraction(file:File,clientIp:string,slotHeld=false,founder=false){
   const title=file.name.replace(/\.[^.]+$/,"").replace(/[_-]+/g," ").trim()||"Uploaded Media Clip";
-  return runPrivateAudioExtraction(()=>normalizeUploadToAudio(file),clientIp,"upload",title,slotHeld);
+  return runPrivateAudioExtraction(()=>normalizeUploadToAudio(file),clientIp,"upload",title,slotHeld,founder);
 }

@@ -91,6 +91,8 @@ export interface RateLimitInfo {
   used: number;
   remaining: number;
   cached_bypass?: boolean;
+  unlimited?: boolean;
+  founder?: boolean;
 }
 
 export interface ScriptXResult {
@@ -108,6 +110,7 @@ export interface ScriptXResult {
   language: string;
   transcription_model?: string;
   transcription_quality?: TranscriptQualitySummary;
+  long_chunks?: Array<{start:number;end:number;status:"verified"|"inaudible";quality?:TranscriptQualitySummary}>;
   full_text: string;
   words: WordTimestamp[];
   segments: TranscriptSegment[];

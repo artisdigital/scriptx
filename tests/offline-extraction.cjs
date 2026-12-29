@@ -13,6 +13,7 @@ const [input,transcript] = process.argv.slice(2);
 if (!input || !transcript) throw Error("usage: node tests/offline-extraction.cjs <owned-fixture.mp4> <local-whisper-transcript.json>");
 const owned = JSON.parse(fs.readFileSync(transcript,"utf8"));
 for(const key of ["OPENAI_API_KEY","GROQ_API_KEY","WORKER_URL","WORKER_SHARED_SECRET","NEXT_PUBLIC_SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","PROXY_URL","COOKIES_B64"]) delete process.env[key];
+delete process.env.SCRIPTX_DAILY_FREE_LIMIT;
 process.env.FREE_DAILY_LIMIT="3";
 process.env.SCRIPTX_ENABLE_GROQ="true";
 process.env.SCRIPTX_ENABLE_OPENAI="false";
@@ -32,7 +33,7 @@ const startJobs = ownedJobs();
 global.fetch=async (url, options={})=>{
   const target=String(url); touched.push(target);
   if(target === "https://api.groq.com/openai/v1/audio/transcriptions"){
-    assert.equal(options.body.get("model"),"whisper-large-v3-turbo");
+    assert(["whisper-large-v3-turbo","whisper-large-v3"].includes(options.body.get("model")));
     const f=options.body.get("file"); assert.equal(f.type,"audio/mpeg"); assert(f.size>500 && f.size<24*1024*1024);
     if(groqStatus!==200) return new Response("synthetic test rate limit",{status:groqStatus});
     return Response.json({text:owned.text,language:"en",duration:owned.duration,words:owned.segments.flatMap(s=>s.words),segments:owned.segments.map((s,i)=>({...s,id:i,no_speech_prob:0.05,avg_logprob:-0.25,compression_ratio:1.1}))});
@@ -81,7 +82,7 @@ global.fetch=async (url, options={})=>{
  await assert.rejects(()=>pipeline.runRealFileUploadExtraction(sourceFile,"synthetic-ip-test"),e=>e.statusCode===429);
  assert.equal((await store.getIpRateLimitStatus("synthetic-ip-test")).remaining,2);
  assert.deepEqual(ownedJobs(),startJobs); assert(touched.every(x=>x.startsWith("https://api.groq.com/")));
- console.log("PASS failing Groq request consumes no app quota and never falls back to OpenAI; temp cleanup.");
+ console.log("PASS both free Groq models rate-limited, no app quota and never falls back to OpenAI; temp cleanup.");
  groqStatus=200;
  const releases=await Promise.all([0,1,2,3].map(()=>store.reserveIpDailyRun("reservation-test")));
  assert.equal(releases.filter(Boolean).length,3);

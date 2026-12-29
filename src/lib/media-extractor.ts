@@ -49,12 +49,31 @@ class CommandFailure extends Error {
   }
 }
 
+export function childMediaEnvironment():NodeJS.ProcessEnv {
+  const names=["PATH","HOME","USERPROFILE","TMP","TEMP","TMPDIR","SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","APPDATA","LOCALAPPDATA","PYTHONPATH","PYTHONIOENCODING","LANG","LC_ALL","SSL_CERT_FILE","SSL_CERT_DIR","REQUESTS_CA_BUNDLE","CURL_CA_BUNDLE","NODE_EXTRA_CA_CERTS"];
+  const env:NodeJS.ProcessEnv={NODE_ENV:process.env.NODE_ENV||"production"};
+  for(const k of names)if(process.env[k]!==undefined)env[k]=process.env[k];
+  env.PATH=["/opt/ytdlp-venv/bin","/usr/local/bin",process.env.PATH||""].filter((_,i)=>process.platform!=="win32"||i===2).join(path.delimiter);
+  for(const k of ["NO_PROXY","no_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"])env[k]="";
+  return env;
+}
+export function extractorFailureCategory(stderr:string):"access_wall"|"rights_restricted"|"format_unavailable"|"source_limit"|"transport_refused"|"unknown" {
+  const s=stderr.toLowerCase();
+  if(/sign[ -]?in|log[ -]?in|authentication|not a bot|captcha|anti.bot|challenge page|cookie.*required|cookies.*login|rate.limit|429/.test(s))return "access_wall";
+  if(/private|drm|copyright|geo.?restrict|not available in your country|region|age.restrict|members.only|subscriber.only|password.protected/.test(s))return "rights_restricted";
+  if(/requested format is not available|no video formats|no suitable extractor|unsupported url|no formats found/.test(s))return "format_unavailable";
+  if(/duration|max-filesize|larger than|file is too large|does not pass filter/.test(s))return "source_limit";
+  if(/http(?: error)?[ :]*403|403 forbidden|connection reset|tls handshake|transport error|connection refused/.test(s))return "transport_refused";
+  return "unknown";
+}
+export function mayRetryPublicTransport(stderr:string,curlCffi:boolean){return curlCffi&&extractorFailureCategory(stderr)==="transport_refused";}
+
 /** No shell. Bound logs and wall time; stop only the child process tree we launched. */
 export async function runBoundedCommand(bin: string, args: string[], timeoutMs: number, jobDir?: string, maxDiskBytes=MAX_JOB_DISK_BYTES): Promise<{stdout: string; stderr: string}> {
   const child = spawn(bin, args, {
     cwd: jobDir, windowsHide: true, detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NO_PROXY:"", no_proxy:"", HTTP_PROXY:"", HTTPS_PROXY:"", ALL_PROXY:"", http_proxy:"", https_proxy:"", all_proxy:"", PATH: ["/opt/ytdlp-venv/bin", "/usr/local/bin", process.env.PATH || ""].filter((v, i) => process.platform !== "win32" || i === 2).join(path.delimiter) },
+    env: childMediaEnvironment(),
   });
   let stdout = "", stderr = "", bytes = 0, checking = false;
   let failure: CommandFailure["reason"] | null = null;
@@ -157,9 +176,12 @@ function extractionError(err:unknown):PipelineError{
     if(err.reason==="disk_limit")return new PipelineError("audio_extraction","Media exceeds the local extraction size limit.",413);
     if(err.reason==="missing")return new PipelineError("audio_extraction","Required media runtime tool is unavailable.",503);
     if(err.reason==="output_limit")return new PipelineError("audio_extraction","Extractor output exceeded its safe limit.",502);
-    const s=err.privateStderr.toLowerCase();
-    if(/duration|max-filesize|larger than|file is too large|does not pass filter/.test(s))return new PipelineError("audio_extraction","Only short public clips up to 15 minutes and 50 MB source media are supported.",413);
-    if(/sign in|not a bot|login required|private|unavailable|403|blocked|copyright|region/.test(s))return new PipelineError("audio_extraction","The platform refused this public-media extraction. Use an authorized direct upload or another accessible public clip.",422);
+    const category=extractorFailureCategory(err.privateStderr);
+    if(category==="source_limit")return new PipelineError("audio_extraction","Only short public clips up to 20 minutes and 50 MB source media are supported.",413);
+    if(category==="access_wall")return new PipelineError("audio_extraction","The platform requires sign-in or blocks automated access. Use an authorized local upload.",422);
+    if(category==="rights_restricted")return new PipelineError("audio_extraction","The media is unavailable due to access, rights or region restrictions.",422);
+    if(category==="format_unavailable")return new PipelineError("audio_extraction","No supported public progressive audio/video format was available.",422);
+    if(category==="transport_refused")return new PipelineError("audio_extraction","The public platform transport request was refused. Use an authorized direct file or upload.",422);
   }
   return new PipelineError("audio_extraction","Could not extract a valid audio track from this media.",502);
 }
@@ -192,7 +214,7 @@ export function localDemuxer(header:Buffer):string{
   if(header[0]===0xff&&(header[1]&0xe0)===0xe0)return (header[1]&0x06)===0?"aac":"mp3";
   throw new PipelineError("validation","Unsupported media signature; playlists, manifests and indirect inputs are not accepted.",422);
 }
-async function safeLocalInput(filename:string):Promise<string[]>{
+export async function safeLocalInput(filename:string):Promise<string[]>{
   const file=await fs.open(filename,"r");let h=Buffer.alloc(564);try{const {bytesRead}=await file.read(h,0,h.length,0);h=h.subarray(0,bytesRead);}finally{await file.close();}
   const demuxer=localDemuxer(h);
   return ["-protocol_whitelist","file,pipe","-f",demuxer,...(demuxer==="mov"?["-enable_drefs","0"]:[])];
@@ -203,7 +225,7 @@ async function probeAudio(ffprobe:string,filename:string,dir:string):Promise<num
   const data=JSON.parse(stdout) as {format?:{duration?:string};streams?:{codec_type?:string}[]};
   const duration=Number(data.format?.duration);
   if(!data.streams?.some(s=>s.codec_type==="audio")||!Number.isFinite(duration)||duration<=0)throw new PipelineError("audio_extraction","No valid audio track found.",422);
-  if(duration>MAX_DURATION_SECONDS+.1)throw new PipelineError("audio_extraction","Audio exceeds the 15 minute limit.",413);
+  if(duration>MAX_DURATION_SECONDS+.1)throw new PipelineError("audio_extraction","Audio exceeds the 20 minute limit.",413);
   return duration;
 }
 async function measureAudio(ffmpeg:string,ffprobe:string,filename:string,dir:string):Promise<AudioEvidence>{
@@ -221,7 +243,7 @@ async function measureAudio(ffmpeg:string,ffprobe:string,filename:string,dir:str
   const activeSeconds=Math.max(0,durationSeconds-silence.reduce((n,x)=>n+Math.max(0,x.end-x.start),0));
   return {durationSeconds,peakDb:Number(peak[1]),silence,activeSeconds};
 }
-async function normalizeMeasured(ffmpeg:string,ffprobe:string,source:string,dir:string):Promise<{audioPath:string;evidence:AudioEvidence;channelMode:string}>{
+export async function normalizeMeasured(ffmpeg:string,ffprobe:string,source:string,dir:string,allowMeasuredSilence=false):Promise<{audioPath:string;evidence:AudioEvidence;channelMode:string}>{
   async function encode(target:string,filter?:string){
     await runBoundedCommand(ffmpeg,["-nostdin","-v","error","-n",...await safeLocalInput(source),"-i",source,"-map","0:a:0","-vn","-af",filter?filter+",volume=-2dB":"volume=-2dB","-ac","1","-ar","16000","-b:a","48k",target],60000,dir);
     return measureAudio(ffmpeg,ffprobe,target,dir);
@@ -244,12 +266,12 @@ async function normalizeMeasured(ffmpeg:string,ffprobe:string,source:string,dir:
       }
     }
   }
-  requireAudibleAudio(evidence);
+  if(!(allowMeasuredSilence&&evidence.peakDb<-75&&evidence.activeSeconds<.1))requireAudibleAudio(evidence);
   console.info("[scriptx:audio-quality]",JSON.stringify({duration_seconds:Math.round(evidence.durationSeconds*100)/100,active_seconds:Math.round(evidence.activeSeconds*100)/100,peak_db:evidence.peakDb,channel_mode:channelMode,silence_intervals:evidence.silence.length}));
   return {audioPath,evidence,channelMode};
 }
 
-async function readAudio(file:string):Promise<Buffer>{
+export async function readAudio(file:string):Promise<Buffer>{
   const stat=await fs.stat(file);
   if(!stat.isFile()||stat.size<=0||stat.size>MAX_TRANSCRIPTION_BYTES)throw new PipelineError("audio_extraction","Audio is empty or exceeds the 24 MB transcription limit.",413);
   return fs.readFile(file);
@@ -318,9 +340,25 @@ export async function extractAudioAndMetadataWithYtDlp(params:{targetUrl:string;
       // No configured browser cookies or third-party proxy are passed to public extraction.
       const args=["--ignore-config","--no-cache-dir","--no-playlist","--no-progress","--no-warnings","--no-continue",
         "--use-extractors",mediaExtractorSelector(params.platform),"--js-runtimes","node","--socket-timeout","15","--retries","1","--fragment-retries","1","--concurrent-fragments","1",
-        "--max-filesize","50M","--match-filters","!is_live & duration <=? 900","--write-info-json","-f",mediaFormatSelector(params.platform),
+        "--max-filesize","50M","--match-filters","!is_live & duration <=? 1200","--write-info-json","-f",mediaFormatSelector(params.platform),
         "-o",path.join(dir,"source.%(ext)s"),"--downloader","native"];
-      await withRestrictedProxy(proxy=>runBoundedCommand(diag.yt_dlp_path!,[...args,"--proxy",proxy,"--",params.targetUrl],100000,dir,MAX_SOURCE_BYTES+1024*1024));
+      if(params.platform==="youtube")args.push("-S","lang"); // Prefer original language metadata over automatic dubs.
+      await withRestrictedProxy(async proxy=>{
+        const started=Date.now();
+        const attempt=(extra:string[],timeout:number)=>runBoundedCommand(diag.yt_dlp_path!,[...args,...extra,"--proxy",proxy,"--",params.targetUrl],timeout,dir,MAX_SOURCE_BYTES+1024*1024);
+        try{await attempt([],85000);}
+        catch(err){
+          const category=err instanceof CommandFailure?extractorFailureCategory(err.privateStderr):"unknown";
+          console.warn("[scriptx:extractor]",JSON.stringify({platform:params.platform,category,retry:false}));
+          if(!(err instanceof CommandFailure)||err.reason!=="failed"||!mayRetryPublicTransport(err.privateStderr,diag.curl_cffi_available)||Date.now()-started>65000)throw err;
+          // Retry one supported public transport profile within the same egress budget;
+          // no retry for sign-in, CAPTCHA, private, DRM, geo, rate-limit or rights walls.
+          const files=await fs.readdir(dir);for(const f of files)if(/^source\.[A-Za-z0-9.]+$/.test(f)){const target=path.join(dir,f);if(path.dirname(path.resolve(target))===path.resolve(dir))await fs.rm(target,{force:true});}
+          console.info("[scriptx:extractor]",JSON.stringify({platform:params.platform,category:"transport_refused",retry:true}));
+          try{await attempt(["--impersonate","chrome"],Math.max(1000,100000-(Date.now()-started)));}
+          catch(retryErr){console.warn("[scriptx:extractor]",JSON.stringify({platform:params.platform,category:retryErr instanceof CommandFailure?extractorFailureCategory(retryErr.privateStderr):"unknown",retry:true}));throw retryErr;}
+        }
+      });
       const candidates=(await fs.readdir(dir)).filter(name=>/^source\.(mp4|m4a|mp3|webm|wav|mov|aac|ogg|flac)$/i.test(name));
       if(candidates.length!==1)throw new PipelineError("audio_extraction","No single supported video/audio file was downloaded.",422);
       const media=path.join(dir,candidates[0]);
