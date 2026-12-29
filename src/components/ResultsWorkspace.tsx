@@ -204,7 +204,7 @@ export function ResultsWorkspace({
                     : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
-                Word Timestamps ({result.words.length})
+                {result.transcription_quality?.word_timing?.mode==="segments_only"?"Word timing unavailable":`Word Timestamps (${result.words.length})`}
               </button>
             </div>
 

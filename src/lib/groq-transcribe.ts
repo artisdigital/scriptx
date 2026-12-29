@@ -2,7 +2,7 @@ import { cleanEnv } from "./env";
 import { isProviderUsable, MAX_TRANSCRIPTION_BYTES } from "./runtime-policy";
 import type { TranscriptSegment, WordTimestamp, TranscriptQualitySummary } from "./types";
 import { PipelineError } from "./url-resolver";
-import { requireAudibleAudio, verifyProviderTranscript, type AudioEvidence, type ProviderWord, type ProviderSegment } from "./transcript-quality";
+import { requireAudibleAudio, verifyProviderTranscript, newWordTimingDiagnostics, type AudioEvidence, type ProviderWord, type ProviderSegment } from "./transcript-quality";
 
 const GROQ_TRANSCRIPTIONS_URL =
   "https://api.groq.com/openai/v1/audio/transcriptions";
@@ -92,13 +92,14 @@ export async function transcribeAudioWithGroq(params: {
       confidence[field]=valid.length?{min:Math.min(...valid),mean:valid.reduce((a,b)=>a+b,0)/valid.length,max:Math.max(...valid)}:null;
     }
     const quality:TranscriptQualitySummary={version:"quality-v1",model,duration_seconds:params.audioEvidence.durationSeconds,active_seconds:params.audioEvidence.activeSeconds,peak_db:params.audioEvidence.peakDb,silence_intervals:params.audioEvidence.silence.length,segment_count:diagnostics.length,word_count:Array.isArray(payload.words)?payload.words.length:0,confidence};
+    const wordTiming=newWordTimingDiagnostics(); quality.word_timing=wordTiming;
     function logQuality(status:string,reason?:string){
       console.info("[scriptx:transcript-quality]",JSON.stringify({...quality,status,reason}));
       const bounded=diagnostics.slice(0,120);
       for(let i=0;i<bounded.length;i+=20)console.info("[scriptx:transcript-quality-segments]",JSON.stringify({model,status,offset:i,segments:bounded.slice(i,i+20),omitted:Math.max(0,diagnostics.length-bounded.length)}));
     }
     try{
-      const verified=verifyProviderTranscript(payload,params.audioEvidence);
+      const verified=verifyProviderTranscript(payload,params.audioEvidence,wordTiming);
       logQuality("pass"); verified.segments[0].quality_summary=quality;
       return {provider:target.provider,model,quality,language:String(payload.language||params.language||"unknown"),fullText:verified.fullText,durationSeconds:params.audioEvidence.durationSeconds,words:verified.words,segments:verified.segments};
     }catch(err){

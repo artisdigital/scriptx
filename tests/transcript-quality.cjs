@@ -33,6 +33,27 @@ global.fetch=async(url,init)=>{assert.equal(String(url),"https://api.groq.com/op
  assert.throws(()=>q.verifyProviderTranscript({...lang,segments:[{start:0,end:.7,text:"sí"},...lang.segments.slice(1)]},evidence(4)),/could not be verified/);
  assert.throws(()=>q.verifyProviderTranscript(lang,evidence(4,[{start:0,end:3.85}])),/could not be verified/);
  console.log("PASS genuine short repeated multilingual utterances accepted; missing confidence, invalid timings, low-confidence and measured silence rejected.");
+ // Synthetic 112-second speech with 448 tokens; exact production raw timestamps
+ // were unavailable. Exercise numeric strings, overlap, small reversals, and tail.
+ const jitterSegments=Array.from({length:56},(_,i)=>segment(i*2,i*2+2,Array.from({length:8},(_,j)=>"token"+(i*8+j)).join(" ")));
+ const jitterWords=jitterSegments.flatMap((s,i)=>Array.from({length:8},(_,j)=>({word:"token"+(i*8+j),start:i*2+j*.25,end:i*2+j*.25+.23})));
+ const verbose={duration:112,text:jitterSegments.map(s=>s.text).join(" "),segments:jitterSegments,words:jitterWords};
+ const mut=(i,patch)=>jitterWords.map((w,j)=>i===j?{...w,...patch}:w);
+ let altered=mut(0,{start:"-0.03",end:".23"});altered[9]={...altered[9],start:1.95,end:2.22};altered[447]={...altered[447],end:112.3};
+ const calibrated=q.verifyProviderTranscript({...verbose,words:altered},evidence(112));
+ assert.equal(calibrated.wordTiming.mode,"adjusted");assert.equal(calibrated.wordTiming.repaired_count,3);assert.equal(calibrated.words.length,448);assert.equal(calibrated.words[0].start,0);assert.equal(calibrated.words[447].end,112);
+ assert.deepEqual(calibrated.words.map(w=>w.word),jitterWords.map(w=>w.word));assert(calibrated.words.every((w,i,a)=>w.end>=w.start&&(!i||w.start>=a[i-1].start)));
+ const reduced=q.verifyProviderTranscript({...verbose,words:mut(90,{start:undefined})},evidence(112));
+ assert.equal(reduced.wordTiming.mode,"segments_only");assert.equal(reduced.words.length,0);assert.equal(reduced.fullText,verbose.text);
+ const cached={full_text:reduced.fullText,duration_seconds:112,words:reduced.words,segments:reduced.segments};
+ assert.equal(q.isQualityStampedTranscript(cached),false);reduced.segments[0].quality_summary={word_timing:reduced.wordTiming};assert(q.isQualityStampedTranscript(cached));
+ assert.throws(()=>q.verifyProviderTranscript({...verbose,words:mut(90,{word:"unrelated",start:undefined})},evidence(112)),/could not be verified/);
+ assert.throws(()=>q.verifyProviderTranscript({...verbose,words:jitterWords.map((w,i)=>i%4===0?{...w,start:null}:w)},evidence(112)),/could not be verified/);
+ assert.throws(()=>q.verifyProviderTranscript({...verbose,words:jitterWords.map((w,i)=>i>=80&&i<=82?{...w,end:200}:w)},evidence(112)),/could not be verified/);
+ assert.throws(()=>q.verifyProviderTranscript({...verbose,words:jitterWords.map(w=>({...w,end:w.start}))},evidence(112)),/could not be verified/);
+ assert.throws(()=>q.verifyProviderTranscript({...verbose,words:mut(90,{start:undefined}),segments:jitterSegments.map(s=>({...s,no_speech_prob:.99}))},evidence(112)),/could not be verified/);
+ console.log("PASS synthetic 112s timing jitter/coercion, segment-only fallback, explicit cache stamp, repeated missing/degenerate/out-of-range timestamps and confidence rejection.");
+
  const actual=await media.normalizeUploadToAudio(sound("scriptx-owned-speech.wav"));
  const good={text:source.text,language:"en",duration:actual.durationSeconds,words:source.segments.flatMap(s=>s.words),segments:source.segments.map(s=>segment(s.start,s.end,s.text))};
  const bad={...good,segments:good.segments.map(s=>({...s,no_speech_prob:.99}))};

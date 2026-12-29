@@ -34,6 +34,7 @@ export interface TranscriptQualitySummary {
   silence_intervals: number;
   segment_count: number;
   word_count: number;
+  word_timing?: import("./transcript-quality").WordTimingDiagnostics;
   confidence: Record<string,{min:number;mean:number;max:number} | null>;
 }
 
