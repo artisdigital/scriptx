@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { cleanEnv } from "@/lib/env";
+import { isProviderEnabled, isProviderUsable } from "@/lib/runtime-policy";
 import type { RuntimeDiagnostics } from "@/lib/media-extractor";
 
 export const dynamic = "force-dynamic";
@@ -25,13 +26,15 @@ function configurationSnapshot() {
   const openai = Boolean(cleanEnv("OPENAI_API_KEY"));
   const yt = findBinary(cleanEnv("YT_DLP_PATH"), "yt-dlp", ["/usr/local/bin/yt-dlp", "/opt/ytdlp-venv/bin/yt-dlp"]);
   const ffmpeg = findBinary(cleanEnv("FFMPEG_PATH"), "ffmpeg", ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"]);
+  const ffprobe = findBinary(cleanEnv("FFPROBE_PATH"), "ffprobe", ["/usr/bin/ffprobe", "/usr/local/bin/ffprobe"]);
   return {
     yt_dlp_path: yt, yt_dlp_version: null,
-    ffmpeg_path: ffmpeg, ffmpeg_available: Boolean(ffmpeg),
+    ffmpeg_path: ffmpeg, ffmpeg_available: Boolean(ffmpeg), ffprobe_path: ffprobe,
+    supabase_configured: Boolean(cleanEnv("NEXT_PUBLIC_SUPABASE_URL") && cleanEnv("SUPABASE_SERVICE_ROLE_KEY")),
     curl_cffi_available: null,
     groq_key_configured: groq, openai_key_configured: openai,
     llm_key_configured: groq || openai,
-    transcription_provider: groq ? "groq" : openai ? "openai" : null,
+    transcription_provider: isProviderUsable("groq") ? "groq" : isProviderUsable("openai") ? "openai" : null,
     worker_url_configured: Boolean(cleanEnv("WORKER_URL")),
     proxy_configured: Boolean(cleanEnv("PROXY_URL")),
     cookies_configured: Boolean(cleanEnv("COOKIES_B64")),
@@ -55,8 +58,9 @@ function requestDiagnosticProbe() {
 export function GET(request: Request) {
   if (new URL(request.url).searchParams.get("probe") === "1") requestDiagnosticProbe();
   const diag = checked || configuration;
-  const hasExtractor = Boolean(diag.yt_dlp_path && diag.ffmpeg_available) || diag.worker_url_configured;
-  const hasTranscriptionKey = diag.groq_key_configured || diag.openai_key_configured;
+  const workerEnabled = diag.worker_url_configured && Boolean(cleanEnv("WORKER_SHARED_SECRET")) && cleanEnv("SCRIPTX_ENABLE_REMOTE_WORKER") === "true";
+  const hasExtractor = Boolean(diag.yt_dlp_path && diag.ffmpeg_available && diag.ffprobe_path) || workerEnabled;
+  const hasTranscriptionKey = Boolean(diag.transcription_provider);
   return NextResponse.json({
     status: hasExtractor && hasTranscriptionKey ? "ready" : "degraded",
     liveness: "ok",
@@ -64,6 +68,11 @@ export function GET(request: Request) {
     runtime_probe_in_progress: probeInFlight,
     runtime_probe_completed_at: lastProbeCompleted,
     ...diag,
+    ffprobe_available: Boolean(diag.ffprobe_path),
+    cache_backend: diag.supabase_configured ? "supabase-configured" : "ephemeral-memory",
+    live_provider_enabled: hasTranscriptionKey,
+    groq_enabled: isProviderEnabled("groq"),
+    openai_enabled: isProviderEnabled("openai"),
     timestamp: new Date().toISOString(),
   }, { headers: { "Cache-Control": "no-store" } });
 }

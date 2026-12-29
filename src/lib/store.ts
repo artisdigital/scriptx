@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { cleanEnv } from "./env";
+import { extractCanonicalIdentity } from "./url-utils";
 import type {
   BatchJob,
   HookVaultItem,
@@ -7,15 +8,20 @@ import type {
   ScriptXResult,
 } from "./types";
 
-const FREE_DAILY_LIMIT = Number(cleanEnv("FREE_DAILY_LIMIT") || "3");
+const rawLimit = Number(cleanEnv("FREE_DAILY_LIMIT") || "3");
+const FREE_DAILY_LIMIT = Number.isFinite(rawLimit) ? Math.min(3, Math.max(0, Math.floor(rawLimit))) : 3;
 
 // Bump cache schema version whenever canonical hashing changes so stale entries are flushed
-const CACHE_SCHEMA_VERSION = "v2_strict_video_id";
+const CACHE_SCHEMA_VERSION = "v3_verified_public_identity";
+const MAX_TRANSCRIPT_CACHE_ENTRIES = 20;
+const MAX_BATCH_JOBS = 10;
+const MAX_VAULT_ITEMS = 50;
 
 interface MemoryStore {
   version: string;
   transcriptsByHash: Map<string, ScriptXResult>;
   ipUsage: Map<string, number>;
+  pendingRuns: Map<string, number>;
   hookVault: HookVaultItem[];
   batchJobs: Map<string, BatchJob>;
 }
@@ -29,6 +35,7 @@ function createFreshStore(): MemoryStore {
     version: CACHE_SCHEMA_VERSION,
     transcriptsByHash: new Map(),
     ipUsage: new Map(),
+    pendingRuns: new Map(),
     hookVault: [],
     batchJobs: new Map(),
   };
@@ -77,6 +84,7 @@ async function supabaseFetch(path: string, init: RequestInit = {}): Promise<Resp
       ...(init.headers || {}),
     },
     cache: "no-store",
+    signal: AbortSignal.timeout(8_000),
   });
 }
 
@@ -112,7 +120,9 @@ export async function getIpRateLimitStatus(ip: string): Promise<RateLimitInfo> {
   }
 
   const key = `${ipHash}:${today}`;
-  const used = getMemoryStore().ipUsage.get(key) ?? 0;
+  const local = getMemoryStore();
+  for (const existing of local.ipUsage.keys()) if (!existing.endsWith(":"+today)) local.ipUsage.delete(existing);
+  const used = local.ipUsage.get(key) ?? 0;
   return {
     limit: FREE_DAILY_LIMIT,
     used,
@@ -124,13 +134,24 @@ export async function getIpRateLimitStatus(ip: string): Promise<RateLimitInfo> {
  * Non-destructive check before extraction starts. Does NOT decrement quota so failed
  * extractions never burn the user's daily free runs.
  */
+export async function reserveIpDailyRun(ip:string):Promise<(() => void)|null> {
+  const info = await getIpRateLimitStatus(ip);
+  const key = sha256Hex(ip)+":"+new Date().toISOString().slice(0,10);
+  const pending = getMemoryStore().pendingRuns;
+  const count = pending.get(key)||0;
+  if (info.remaining <= count) return null;
+  pending.set(key,count+1);
+  let released=false;
+  return ()=>{if(released)return;released=true;const n=(pending.get(key)||1)-1;if(n<=0)pending.delete(key);else pending.set(key,n);};
+}
+
 export async function checkIpDailyRunAvailable(ip: string): Promise<{
   allowed: boolean;
   rateLimit: RateLimitInfo;
 }> {
   const rateLimit = await getIpRateLimitStatus(ip);
   return {
-    allowed: rateLimit.remaining > 0,
+    allowed: rateLimit.remaining > (getMemoryStore().pendingRuns.get(sha256Hex(ip)+":"+new Date().toISOString().slice(0,10))||0),
     rateLimit,
   };
 }
@@ -173,7 +194,7 @@ export async function recordSuccessfulIpDailyRun(ip: string): Promise<RateLimitI
   const today = new Date().toISOString().slice(0, 10);
   const key = `${ipHash}:${today}`;
   const store = getMemoryStore();
-  const next = (store.ipUsage.get(key) ?? 0) + 1;
+  const next = Math.min(FREE_DAILY_LIMIT, (store.ipUsage.get(key) ?? 0) + 1);
   store.ipUsage.set(key, next);
   return {
     limit: FREE_DAILY_LIMIT,
@@ -202,6 +223,12 @@ function isDemoOrInvalidRecord(record: {
     return true;
   }
   return false;
+}
+
+function verifiedCacheIdentity(candidate: ScriptXResult, requestedHash: string): boolean {
+  if (isDemoOrInvalidRecord(candidate) || candidate.platform === "upload" || candidate.normalized_url_hash !== requestedHash || !candidate.canonical_url || !candidate.analysis?.hook || !Array.isArray(candidate.segments)) return false;
+  try { const i=extractCanonicalIdentity(candidate.canonical_url); return i.platform===candidate.platform && !!i.cacheKey && sha256Hex(i.cacheKey)===requestedHash; }
+  catch { return false; }
 }
 
 export async function getCachedTranscriptByHash(
@@ -236,23 +263,22 @@ export async function getCachedTranscriptByHash(
             remix_scripts: (row.remix_scripts as ScriptXResult["remix_scripts"]) ?? [],
             cached: true,
             cache_hit_count: Number(row.cache_hit_count || 0) + 1,
-            mode: "live",
+            mode: row.mode === "demo" ? "demo" : "live",
             created_at: String(row.created_at || new Date().toISOString()),
           };
 
-          if (isDemoOrInvalidRecord(candidate)) {
-            // Purge legacy demo/bad entry from Supabase so it never replays
-            void supabaseFetch(
-              `transcripts?id=eq.${encodeURIComponent(candidate.id)}`,
-              { method: "DELETE" }
-            );
+          if (!verifiedCacheIdentity(candidate, normalizedUrlHash)) {
+            // Ignore invalid or legacy cache rows; never delete remote user data on lookup.
             return null;
           }
+          const identity = extractCanonicalIdentity(candidate.canonical_url!);
+          candidate.video_id = identity.videoId;
+          candidate.cache_key = identity.cacheKey ?? undefined;
 
           void supabaseFetch("rpc/record_transcript_cache_hit", {
             method: "POST",
             body: JSON.stringify({ p_transcript_id: row.id }),
-          });
+          }).catch(() => {});
           return candidate;
         }
       }
@@ -265,7 +291,7 @@ export async function getCachedTranscriptByHash(
   const cached = store.transcriptsByHash.get(normalizedUrlHash);
   if (!cached) return null;
 
-  if (isDemoOrInvalidRecord(cached)) {
+  if (!verifiedCacheIdentity(cached, normalizedUrlHash)) {
     store.transcriptsByHash.delete(normalizedUrlHash);
     return null;
   }
@@ -281,7 +307,7 @@ export async function getCachedTranscriptByHash(
 
 export async function saveTranscriptToCache(result: ScriptXResult): Promise<void> {
   // NEVER cache demo data or empty transcripts
-  if (result.mode !== "live" || isDemoOrInvalidRecord(result)) {
+  if (result.mode !== "live" || !verifiedCacheIdentity(result, result.normalized_url_hash)) {
     return;
   }
   if (!result.normalized_url_hash) {
@@ -289,7 +315,8 @@ export async function saveTranscriptToCache(result: ScriptXResult): Promise<void
   }
 
   const store = getMemoryStore();
-  store.transcriptsByHash.set(result.normalized_url_hash, result);
+  store.transcriptsByHash.set(result.normalized_url_hash, {...result, source_url: result.canonical_url});
+  while(store.transcriptsByHash.size > MAX_TRANSCRIPT_CACHE_ENTRIES){const first=store.transcriptsByHash.keys().next().value; if(first)store.transcriptsByHash.delete(first); else break;}
 
   if (isSupabaseConfigured()) {
     try {
@@ -301,7 +328,7 @@ export async function saveTranscriptToCache(result: ScriptXResult): Promise<void
         body: JSON.stringify({
           id: result.id,
           normalized_url_hash: result.normalized_url_hash,
-          source_url: result.source_url,
+          source_url: result.canonical_url,
           canonical_url: result.canonical_url,
           platform: result.platform,
           title: result.title,
@@ -342,6 +369,7 @@ export function saveHookToVault(
     created_at: new Date().toISOString(),
   };
   store.hookVault.unshift(created);
+  if(store.hookVault.length>MAX_VAULT_ITEMS)store.hookVault.length=MAX_VAULT_ITEMS;
   return created;
 }
 
@@ -350,7 +378,8 @@ export function getBatchJob(jobId: string): BatchJob | undefined {
 }
 
 export function saveBatchJob(job: BatchJob): void {
-  getMemoryStore().batchJobs.set(job.id, job);
+  const jobs=getMemoryStore().batchJobs; jobs.set(job.id,job);
+  if(jobs.size>MAX_BATCH_JOBS){for(const [id,value] of jobs){if(id!==job.id&&value.status!=="queued"&&value.status!=="processing"){jobs.delete(id);break;}}}
 }
 
 export function listBatchJobs(): BatchJob[] {

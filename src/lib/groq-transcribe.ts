@@ -1,4 +1,5 @@
 import { cleanEnv } from "./env";
+import { isProviderUsable, MAX_TRANSCRIPTION_BYTES } from "./runtime-policy";
 import type { TranscriptSegment, WordTimestamp } from "./types";
 import { PipelineError } from "./url-resolver";
 
@@ -26,7 +27,7 @@ function getTranscriptionProvider(): {
   apiKey: string;
 } | null {
   const groqKey = cleanEnv("GROQ_API_KEY");
-  if (groqKey) {
+  if (groqKey && isProviderUsable("groq")) {
     return {
       provider: "groq",
       url: GROQ_TRANSCRIPTIONS_URL,
@@ -35,7 +36,7 @@ function getTranscriptionProvider(): {
     };
   }
   const openaiKey = cleanEnv("OPENAI_API_KEY");
-  if (openaiKey) {
+  if (openaiKey && isProviderUsable("openai")) {
     return {
       provider: "openai",
       url: OPENAI_TRANSCRIPTIONS_URL,
@@ -57,13 +58,16 @@ export async function transcribeAudioWithGroq(params: {
   mimeType?: string;
   language?: string;
 }): Promise<WhisperTranscriptionResult> {
+  if (params.audioBuffer.length === 0 || params.audioBuffer.length > MAX_TRANSCRIPTION_BYTES) {
+    throw new PipelineError("transcription", "Normalized audio is empty or exceeds 24 MB.", 413);
+  }
   const target = getTranscriptionProvider();
   if (!target) {
     throw new PipelineError(
       "transcription",
-      "No speech-to-text API key is configured on the server.",
+      "Live transcription is disabled or its provider key is missing.",
       503,
-      "Set either GROQ_API_KEY (Groq whisper-large-v3-turbo) or OPENAI_API_KEY (OpenAI whisper-1) in your environment variables."
+      "Owner must verify provider entitlement and enable SCRIPTX_ENABLE_GROQ or SCRIPTX_ENABLE_OPENAI explicitly. No paid fallback is automatic."
     );
   }
 
@@ -81,8 +85,7 @@ export async function transcribeAudioWithGroq(params: {
     form.append("language", params.language);
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
+  const signal = AbortSignal.timeout(90_000);
 
   let response: Response;
   try {
@@ -92,32 +95,20 @@ export async function transcribeAudioWithGroq(params: {
         Authorization: `Bearer ${target.apiKey}`,
       },
       body: form,
-      signal: controller.signal,
+      signal,
       cache: "no-store",
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new PipelineError(
-      "transcription",
-      `Failed to connect to ${target.provider === "groq" ? "Groq" : "OpenAI"} Whisper API.`,
-      502,
-      msg
-    );
-  } finally {
-    clearTimeout(timer);
+    throw new PipelineError("transcription", signal.aborted ? "Transcription timed out." : "Could not reach the configured transcription provider.", signal.aborted ? 504 : 502);
   }
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
-    console.error(
-      `[scriptx:${target.provider}-whisper] HTTP ${response.status}:`,
-      errBody.slice(0, 500)
-    );
+    await response.body?.cancel().catch(() => {});
+    console.error(`[scriptx:transcription] provider HTTP ${response.status}`);
     throw new PipelineError(
       "transcription",
       `${target.provider === "groq" ? "Groq" : "OpenAI"} Whisper API returned HTTP ${response.status}.`,
-      response.status === 401 ? 401 : 502,
-      errBody.slice(0, 400)
+      response.status === 401 ? 401 : response.status === 429 ? 429 : 502
     );
   }
 

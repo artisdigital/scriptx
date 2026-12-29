@@ -1,14 +1,14 @@
 import { NextResponse } from "next/server";
 import { runRealUrlExtraction } from "@/lib/extract-pipeline";
-import { listBatchJobs, newId, saveBatchJob } from "@/lib/store";
+import { extractClientIp, listBatchJobs, newId, saveBatchJob } from "@/lib/store";
 import type { BatchItem, BatchJob } from "@/lib/types";
 import { PipelineError } from "@/lib/url-resolver";
 import { detectPlatform } from "@/lib/url-utils";
 
 const MAX_BATCH_URLS = 25;
-const MAX_CONCURRENCY = 3;
+const MAX_CONCURRENCY = 1;
 
-async function processBatchQueue(job: BatchJob): Promise<void> {
+async function processBatchQueue(job: BatchJob, ip: string): Promise<void> {
   job.status = "processing";
   saveBatchJob({ ...job, items: [...job.items] });
 
@@ -24,7 +24,7 @@ async function processBatchQueue(job: BatchJob): Promise<void> {
       saveBatchJob({ ...job, items: [...job.items] });
 
       try {
-        const { result, wasCached } = await runRealUrlExtraction(item.source_url);
+        const { result, wasCached } = await runRealUrlExtraction(item.source_url, ip);
         item.status = "completed";
         item.was_cached = wasCached;
         item.platform = result.platform;
@@ -116,7 +116,7 @@ export async function POST(request: Request) {
     };
 
     saveBatchJob(job);
-    void processBatchQueue(job);
+    void processBatchQueue(job, extractClientIp(request));
 
     return NextResponse.json({ job }, { status: 202 });
   } catch (err) {

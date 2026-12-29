@@ -1,0 +1,95 @@
+// Offline local regression: real FFmpeg upload normalization and cached Whisper
+// fixture transcript injected into Groq-shaped response. No internet or paid API.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const ts = require("typescript");
+require.extensions[".ts"] = (mod, filename) => {
+  const source = fs.readFileSync(filename, "utf8");
+  mod._compile(ts.transpileModule(source, {compilerOptions: {module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText,filename);
+};
+const [input,transcript] = process.argv.slice(2);
+if (!input || !transcript) throw Error("usage: node tests/offline-extraction.cjs <owned-fixture.mp4> <local-whisper-transcript.json>");
+const owned = JSON.parse(fs.readFileSync(transcript,"utf8"));
+for(const key of ["OPENAI_API_KEY","GROQ_API_KEY","WORKER_URL","WORKER_SHARED_SECRET","NEXT_PUBLIC_SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","PROXY_URL","COOKIES_B64"]) delete process.env[key];
+process.env.FREE_DAILY_LIMIT="3";
+process.env.SCRIPTX_ENABLE_GROQ="true";
+process.env.SCRIPTX_ENABLE_OPENAI="false";
+process.env.SCRIPTX_AUTO_REMIX="false";
+const runtime=require("../src/lib/runtime-policy.ts");
+const media=require("../src/lib/media-extractor.ts");
+const pipeline=require("../src/lib/extract-pipeline.ts");
+const store=require("../src/lib/store.ts");
+const urls=require("../src/lib/url-utils.ts");
+const resolver=require("../src/lib/url-resolver.ts");
+const speech=require("../src/lib/groq-transcribe.ts");
+const touched = [];
+let groqStatus = 200;
+const sourceFile = new File([fs.readFileSync(input)],"owned-test.mp4",{type:"video/mp4"});
+const ownedJobs = ()=>fs.readdirSync(os.tmpdir()).filter(x=>x.startsWith("scriptx-job-")).sort();
+const startJobs = ownedJobs();
+global.fetch=async (url, options={})=>{
+  const target=String(url); touched.push(target);
+  if(target === "https://api.groq.com/openai/v1/audio/transcriptions"){
+    assert.equal(options.body.get("model"),"whisper-large-v3-turbo");
+    const f=options.body.get("file"); assert.equal(f.type,"audio/mpeg"); assert(f.size>500 && f.size<24*1024*1024);
+    if(groqStatus!==200) return new Response("synthetic test rate limit",{status:groqStatus});
+    return Response.json({text:owned.text,language:"en",duration:owned.duration,words:owned.segments.flatMap(s=>s.words),segments:owned.segments.map((s,i)=>({...s,id:i}))});
+  }
+  // Deliberately exercise deterministic transcript-based analysis fallback.
+  if(target === "https://api.groq.com/openai/v1/chat/completions") return new Response("synthetic 429",{status:429});
+  throw Error("UNEXPECTED external fetch: "+target);
+};
+(async()=>{
+ assert.equal(runtime.isProviderUsable("groq"),false);
+ process.env.GROQ_API_KEY="synthetic-not-real-groq-key";
+ process.env.OPENAI_API_KEY="synthetic-not-real-openai-key";
+ assert(runtime.isProviderUsable("groq")); assert.equal(runtime.isProviderUsable("openai"),false);
+ console.log("PASS Groq explicit opt-in; OpenAI present but disabled.");
+ let d=await media.getRuntimeDiagnostics(); assert(d.ffmpeg_available && d.ffprobe_path);
+ console.log("PASS actual runtime ffmpeg/ffprobe; yt-dlp version="+d.yt_dlp_version);
+ const normalized=await media.normalizeUploadToAudio(sourceFile); assert(normalized.durationSeconds>0 && normalized.audioBuffer.length>500);
+ assert.deepEqual(ownedJobs(),startJobs);
+ console.log("PASS real fixture normalization; audio bytes="+normalized.audioBuffer.length+" duration="+normalized.durationSeconds+"; owned temp cleanup.");
+ const y=await resolver.resolveVideoUrl("https://www.youtube.com/shorts/AbCdEf12345?si=tracker");
+ assert.equal(y.videoId,"AbCdEf12345");
+ assert.equal(y.normalizedUrlHash,(await resolver.resolveVideoUrl("https://youtu.be/AbCdEf12345?t=5")).normalizedUrlHash);
+ const tk=await resolver.resolveVideoUrl("https://www.tiktok.com/@example/video/1234567890123456789?x=1");
+ assert.equal(tk.cacheKey,"tiktok:1234567890123456789"); assert.notEqual(y.normalizedUrlHash,tk.normalizedUrlHash);
+ assert.equal(urls.detectPlatform("https://youtube.com.attacker.invalid/shorts/AbCdEf12345"),null);
+ assert.equal(urls.detectPlatform("https://user:pass@youtube.com/watch?v=AbCdEf12345"),null);
+ assert.equal(urls.detectPlatform("https://youtube.com:8000/watch?v=AbCdEf12345"),null);
+ console.log("PASS YouTube/TikTok canonical IDs, tracking normalization, SSRF-shaped hostile input rejected.");
+ const a=await pipeline.runRealFileUploadExtraction(sourceFile,"synthetic-ip-test");
+ assert.equal(a.result.platform,"upload");assert(a.result.full_text.includes("quick brown fox"));assert(a.result.words.length>4);
+ assert.equal(a.result.cached,false);assert.equal(await store.getCachedTranscriptByHash(a.result.normalized_url_hash),null);
+ assert.equal((await store.getIpRateLimitStatus("synthetic-ip-test")).remaining,2);
+ assert.deepEqual(ownedJobs(),startJobs);
+ console.log("PASS real FFmpeg fixture -> stubbed Groq transport (actual owned offline Whisper transcript) -> analysis -> result; no private upload cached.");
+ const pub={...a.result,platform:"youtube",canonical_url:y.canonicalUrl,source_url:y.originalUrl,video_id:y.videoId,normalized_url_hash:y.normalizedUrlHash,cache_key:y.cacheKey};
+ await store.saveTranscriptToCache(pub);
+ const cached=await pipeline.runRealUrlExtraction("https://youtu.be/AbCdEf12345?t=9","synthetic-ip-test");
+ assert(cached.wasCached);assert.equal(cached.result.full_text,a.result.full_text);
+ assert.equal((await store.getIpRateLimitStatus("synthetic-ip-test")).remaining,2);
+ await store.saveTranscriptToCache({...pub,normalized_url_hash:tk.normalizedUrlHash});
+ assert.equal(await store.getCachedTranscriptByHash(tk.normalizedUrlHash),null);
+ await store.saveTranscriptToCache({...pub,canonical_url:tk.canonicalUrl});
+ assert.equal((await store.getCachedTranscriptByHash(y.normalizedUrlHash)).video_id,y.videoId);
+ console.log("PASS identity cache hit bypasses quota; wrong hash and cross-platform poisoned rows rejected.");
+ groqStatus=429;
+ await assert.rejects(()=>pipeline.runRealFileUploadExtraction(sourceFile,"synthetic-ip-test"),e=>e.statusCode===429);
+ assert.equal((await store.getIpRateLimitStatus("synthetic-ip-test")).remaining,2);
+ assert.deepEqual(ownedJobs(),startJobs); assert(touched.every(x=>x.startsWith("https://api.groq.com/")));
+ console.log("PASS failing Groq request consumes no app quota and never falls back to OpenAI; temp cleanup.");
+ groqStatus=200;
+ const releases=await Promise.all([0,1,2,3].map(()=>store.reserveIpDailyRun("reservation-test")));
+ assert.equal(releases.filter(Boolean).length,3);
+ releases.filter(Boolean).forEach(r=>r());
+ assert.equal((await store.getIpRateLimitStatus("reservation-test")).remaining,3);
+ console.log("PASS three-run concurrent reservation cap; release restores availability.");
+ const invalid = new File([Buffer.from("not media")],"bad.mp4",{type:"video/mp4"});
+ await assert.rejects(()=>media.normalizeUploadToAudio(invalid));assert.deepEqual(ownedJobs(),startJobs);
+ console.log("PASS invalid media fails and owned temp directory cleaned.");
+ console.log("ALL OFFLINE EXTRACTION REGRESSIONS PASSED; NO NETWORK PROVIDER CALLS; actual local FFmpeg, simulated transport only.");
+})().catch(e=>{console.error(e);process.exitCode=1});

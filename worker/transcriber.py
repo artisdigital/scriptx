@@ -21,18 +21,12 @@ async def transcribe_audio_with_groq(
     with word-level and segment-level timestamps enabled. Never falls back to mock data.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GROQ_API_KEY is not configured on the worker.")
+    if os.getenv("SCRIPTX_ENABLE_GROQ","").strip()!="true" or not api_key:
+        raise RuntimeError("Groq worker provider is disabled or missing its approved key.")
+    if not 0<audio_path.stat().st_size<=24*1024*1024:raise ValueError("Normalized audio exceeds safe size.")
 
-    form_fields: list[tuple[str, str]] = [
-        ("model", GROQ_WHISPER_MODEL),
-        ("response_format", "verbose_json"),
-        ("temperature", "0"),
-        ("timestamp_granularities[]", "word"),
-        ("timestamp_granularities[]", "segment"),
-    ]
-    if language:
-        form_fields.append(("language", language))
+    form_fields = {"model":GROQ_WHISPER_MODEL,"response_format":"verbose_json","temperature":"0","timestamp_granularities[]":["word","segment"]}
+    if language:form_fields["language"]=language
 
     async with httpx.AsyncClient(timeout=90.0) as client:
         with audio_path.open("rb") as audio_file:
@@ -46,7 +40,7 @@ async def transcribe_audio_with_groq(
 
     if response.status_code >= 400:
         raise RuntimeError(
-            f"Groq Whisper API error ({response.status_code}): {response.text[:300]}"
+            f"Groq Whisper API error ({response.status_code})."
         )
 
     payload = response.json()

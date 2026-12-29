@@ -4,12 +4,15 @@ import {
   analyzeTranscriptWithLLM,
   generateRemixesWithLLM,
 } from "./llm-client";
-import { extractAudioAndMetadataWithYtDlp } from "./media-extractor";
+import { extractAudioAndMetadataWithYtDlp, normalizeUploadToAudio } from "./media-extractor";
+import { isProviderUsable } from "./runtime-policy";
 import {
   getCachedTranscriptByHash,
   newId,
   saveTranscriptToCache,
   sha256Hex,
+  reserveIpDailyRun,
+  recordSuccessfulIpDailyRun,
 } from "./store";
 import type {
   Platform,
@@ -80,34 +83,28 @@ async function callRemoteWorkerForUrl(
       },
       body: JSON.stringify({ url: rawUrl, transcribe: true }),
       cache: "no-store",
+      signal: AbortSignal.timeout(120_000),
     });
   } catch (err) {
     throw new PipelineError(
       "audio_extraction",
       "Could not reach the configured FastAPI audio worker.",
-      502,
-      err instanceof Error ? err.message : String(err)
+      502
     );
   }
 
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    let detail = text;
-    try {
-      const parsed = JSON.parse(text) as { detail?: string; error?: string };
-      detail = parsed.detail || parsed.error || text;
-    } catch {
-      // keep raw text
-    }
+    await res.body?.cancel().catch(() => {});
     throw new PipelineError(
       "audio_extraction",
       `Audio worker failed (HTTP ${res.status}).`,
-      res.status >= 400 && res.status < 600 ? res.status : 502,
-      detail.slice(0, 500)
+      res.status >= 400 && res.status < 600 ? res.status : 502
     );
   }
 
-  return (await res.json()) as WorkerResponse;
+  const data = (await res.json()) as WorkerResponse;
+  if (data.mode !== "live" || !data.metadata || !data.full_text?.trim() || !Array.isArray(data.words) || !Array.isArray(data.segments)) throw new PipelineError("transcription","Worker returned invalid or empty transcript.",502);
+  return data;
 }
 
 /**
@@ -119,7 +116,7 @@ async function callRemoteWorkerForUrl(
  * 5. Analyze real transcript for Viral X-Ray + optional initial remixes.
  * NEVER falls back to mock or demo data.
  */
-export async function runRealUrlExtraction(rawUrl: string): Promise<{
+export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Promise<{
   result: ScriptXResult;
   wasCached: boolean;
 }> {
@@ -134,6 +131,12 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
     }
   }
 
+  const configuredWorkerUrl = cleanEnv("WORKER_URL");
+  const remoteEnabled = Boolean(configuredWorkerUrl && cleanEnv("WORKER_SHARED_SECRET") && cleanEnv("SCRIPTX_ENABLE_REMOTE_WORKER") === "true" && /^https:\/\//i.test(configuredWorkerUrl));
+  if (!remoteEnabled && !isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503,"Owner must enable an approved provider explicitly; paid fallback is off.");
+  const release = await reserveIpDailyRun(clientIp);
+  if (!release) throw new PipelineError("rate_limit","Daily free run limit reached; cached public videos remain available.",429);
+  try {
   // 3. Extract real audio + metadata + Whisper word-level transcription
   let title: string;
   let authorHandle: string;
@@ -146,8 +149,7 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
   let finalVideoId: string | null = resolved.videoId;
   let finalCanonicalUrl = resolved.canonicalUrl;
 
-  const configuredWorkerUrl = cleanEnv("WORKER_URL");
-  if (configuredWorkerUrl && /^https?:\/\//i.test(configuredWorkerUrl)) {
+  if (configuredWorkerUrl && remoteEnabled) {
     const workerData = await callRemoteWorkerForUrl(
       configuredWorkerUrl,
       resolved.canonicalUrl
@@ -160,14 +162,18 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
     fullText = workerData.full_text;
     words = workerData.words;
     segments = workerData.segments;
+    if (workerData.metadata.platform !== resolved.platform || (finalVideoId && workerData.metadata.video_id !== finalVideoId)) throw new PipelineError("audio_extraction","Worker video identity mismatch.",422);
     finalVideoId = workerData.metadata.video_id || finalVideoId;
     if (workerData.metadata.canonical_url) {
-      finalCanonicalUrl = workerData.metadata.canonical_url;
+      const i=extractCanonicalIdentity(workerData.metadata.canonical_url);
+      if(i.platform!==resolved.platform || (i.videoId && finalVideoId && i.videoId!==finalVideoId))throw new PipelineError("audio_extraction","Worker canonical identity mismatch.",422);
+      finalCanonicalUrl=i.canonicalUrl;
     }
   } else {
     const media = await extractAudioAndMetadataWithYtDlp({
       targetUrl: resolved.canonicalUrl,
       platform: resolved.platform,
+      expectedVideoId: resolved.videoId,
     });
 
     // If initial short-link redirect didn't expose ID, recover exact canonical ID from yt-dlp
@@ -177,7 +183,7 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
     if (media.webpageUrl) {
       try {
         const postIdentity = extractCanonicalIdentity(media.webpageUrl);
-        if (postIdentity.videoId) {
+        if (postIdentity.videoId && postIdentity.platform===resolved.platform && (!finalVideoId || postIdentity.videoId===finalVideoId)) {
           finalVideoId = postIdentity.videoId;
           finalCanonicalUrl = postIdentity.canonicalUrl;
         }
@@ -222,6 +228,7 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
   // 5. Generate initial remixes only when LLM key is available (never static placeholders)
   let remixScripts: RemixScript[] = [];
   try {
+    if (cleanEnv("SCRIPTX_AUTO_REMIX") !== "true") throw new Error("Automatic remix is disabled.");
     const remixed = await generateRemixesWithLLM({
       sourceTitle: title,
       sourceTranscript: fullText,
@@ -269,29 +276,31 @@ export async function runRealUrlExtraction(rawUrl: string): Promise<{
     await saveTranscriptToCache(result);
   }
 
+  await recordSuccessfulIpDailyRun(clientIp);
   return { result, wasCached: false };
+  } finally { release(); }
 }
 
-export async function runRealFileUploadExtraction(file: File): Promise<{
+export async function runRealFileUploadExtraction(file: File, clientIp: string): Promise<{
   result: ScriptXResult;
   wasCached: boolean;
 }> {
-  const bytes = Buffer.from(await file.arrayBuffer());
-  const fileHash = sha256Hex(Buffer.concat([Buffer.from("upload:"), bytes]));
-
-  const cached = await getCachedTranscriptByHash(fileHash);
-  if (cached) {
-    return { result: cached, wasCached: true };
-  }
+  if (!isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503);
+  const release=await reserveIpDailyRun(clientIp);
+  if(!release)throw new PipelineError("rate_limit","Daily free run limit reached.",429);
+  try {
+  // Private uploads do not enter a shared transcript cache or persistent Supabase table.
+  const audio=await normalizeUploadToAudio(file);
+  const fileHash = sha256Hex(Buffer.concat([Buffer.from("upload-audio:"), audio.audioBuffer]));
 
   const cleanTitle =
     file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() ||
     "Uploaded Media Clip";
 
   const transcription = await transcribeAudioWithGroq({
-    audioBuffer: bytes,
-    filename: file.name || "upload.mp3",
-    mimeType: file.type || "application/octet-stream",
+    audioBuffer: audio.audioBuffer,
+    filename: audio.audioFilename,
+    mimeType: audio.audioMimeType,
   });
 
   const { analysis } = await analyzeTranscriptWithLLM({
@@ -302,6 +311,7 @@ export async function runRealFileUploadExtraction(file: File): Promise<{
 
   let remixScripts: RemixScript[] = [];
   try {
+    if (cleanEnv("SCRIPTX_AUTO_REMIX") !== "true") throw new Error("Automatic remix is disabled.");
     const remixed = await generateRemixesWithLLM({
       sourceTitle: cleanTitle,
       sourceTranscript: transcription.fullText,
@@ -341,6 +351,7 @@ export async function runRealFileUploadExtraction(file: File): Promise<{
     created_at: new Date().toISOString(),
   };
 
-  await saveTranscriptToCache(result);
+  await recordSuccessfulIpDailyRun(clientIp);
   return { result, wasCached: false };
+  } finally { release(); }
 }

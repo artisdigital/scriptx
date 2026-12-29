@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1
-# Full-stack ScriptX container: Node.js 20 (Debian Bookworm) + Python 3 venv + ffmpeg + yt-dlp[default,curl-cffi]
+# Full-stack ScriptX container: Node.js 24 (Debian Bookworm) + Python 3 venv + ffmpeg + yt-dlp[default,curl-cffi]
 # Ready for Render Free Tier, local Docker (`docker compose up --build`), and any Docker host.
 
-FROM node:20-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
 
-COPY package.json bun.lock* package-lock.json* ./
-RUN npm ci || npm install
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY . .
 RUN npm run build
 
-FROM node:20-bookworm-slim AS runner
+FROM node:24-bookworm-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/ytdlp-venv \
-    && /opt/ytdlp-venv/bin/pip install --no-cache-dir --upgrade pip "yt-dlp[default,curl-cffi]" \
+    && /opt/ytdlp-venv/bin/pip install --no-cache-dir --upgrade pip "yt-dlp[default,curl-cffi]==2026.12.12" \
     && ln -sf /opt/ytdlp-venv/bin/yt-dlp /usr/local/bin/yt-dlp \
     && chmod -R a+rX /opt/ytdlp-venv
 
@@ -47,6 +47,8 @@ USER nextjs
 # Fail fast at build time if the runtime user cannot run yt-dlp, ffmpeg, or import curl_cffi
 RUN yt-dlp --version \
     && ffmpeg -version \
+    && ffprobe -version \
+    && node --version && node -e "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)" \
     && /opt/ytdlp-venv/bin/python -c "import curl_cffi; print('curl_cffi ok')"
 
 EXPOSE 8080

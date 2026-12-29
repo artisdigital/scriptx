@@ -40,3 +40,22 @@ upload/
 .DS_Store
 *.log
 npm-debug.log*
+
+# Other local secrets / generated QA files
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+service-account.json
+.ssh/
+.venv/
+__pycache__/
+.pytest_cache/
+coverage/
+test-results/
+playwright-report/
+uploads/

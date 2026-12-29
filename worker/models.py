@@ -33,6 +33,7 @@ class MediaMetadata(BaseModel):
     source_url: str | None = None
     canonical_url: str | None = None
     normalized_url_hash: str
+    video_id: str | None = None
     title: str
     author_handle: str | None = None
     duration_seconds: float

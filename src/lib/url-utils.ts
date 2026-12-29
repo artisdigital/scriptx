@@ -17,8 +17,9 @@ export interface CanonicalIdentity {
 
 export function detectPlatform(rawUrl: string): Exclude<Platform, "upload"> | null {
   try {
+    if (rawUrl.length > 2048) return null;
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.port) {
       return null;
     }
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
@@ -26,7 +27,7 @@ export function detectPlatform(rawUrl: string): Exclude<Platform, "upload"> | nu
       Exclude<Platform, "upload">,
       string[],
     ][]) {
-      if (domains.some((d) => host === d || host.endsWith(`.${d}`))) {
+      if (domains.some((d) => host === d)) {
         return platform;
       }
     }
@@ -39,7 +40,7 @@ export function detectPlatform(rawUrl: string): Exclude<Platform, "upload"> | nu
 export function isSupportedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^www\./, "");
   return Object.values(PLATFORM_HOSTS).some((domains) =>
-    domains.some((d) => host === d || host.endsWith(`.${d}`))
+    domains.some((d) => host === d)
   );
 }
 
@@ -103,13 +104,14 @@ export function extractCanonicalIdentity(rawUrl: string): CanonicalIdentity {
   }
 
   if (platform === "instagram") {
-    const match = path.match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+    const match = path.match(/^\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)(?:\/|$)/i);
     if (match) {
-      const shortcode = match[1];
+      const shortcode = match[2];
+      const kind = match[1].toLowerCase() === "reels" ? "reel" : match[1].toLowerCase();
       return {
         platform: "instagram",
         videoId: shortcode,
-        canonicalUrl: `https://www.instagram.com/reel/${shortcode}/`,
+        canonicalUrl: `https://www.instagram.com/${kind}/${shortcode}/`,
         cacheKey: `instagram:${shortcode}`,
         needsRedirectResolution: false,
       };
@@ -129,16 +131,16 @@ export function extractCanonicalIdentity(rawUrl: string): CanonicalIdentity {
     let videoId: string | null = null;
     if (host === "youtu.be") {
       const seg = path.replace(/^\/+/, "").split("/")[0];
-      if (seg && /^[A-Za-z0-9_-]{6,20}$/.test(seg)) {
+      if (seg && /^[A-Za-z0-9_-]{11}$/.test(seg)) {
         videoId = seg;
       }
     } else {
-      const shortsMatch = path.match(/^\/shorts\/([A-Za-z0-9_-]{6,20})/i);
-      const embedMatch = path.match(/^\/(?:embed|live|v)\/([A-Za-z0-9_-]{6,20})/i);
+      const shortsMatch = path.match(/^\/shorts\/([A-Za-z0-9_-]{11})(?:\/|$)/i);
+      const embedMatch = path.match(/^\/(?:embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/i);
       const watchV = parsed.searchParams.get("v");
       if (shortsMatch) videoId = shortsMatch[1];
       else if (embedMatch) videoId = embedMatch[1];
-      else if (watchV && /^[A-Za-z0-9_-]{6,20}$/.test(watchV)) videoId = watchV;
+      else if (watchV && /^[A-Za-z0-9_-]{11}$/.test(watchV)) videoId = watchV;
     }
 
     if (videoId) {

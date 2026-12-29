@@ -5,10 +5,8 @@ import {
   runRealUrlExtraction,
 } from "@/lib/extract-pipeline";
 import {
-  checkIpDailyRunAvailable,
   extractClientIp,
   getIpRateLimitStatus,
-  recordSuccessfulIpDailyRun,
 } from "@/lib/store";
 import type { ApiErrorPayload, PipelineStage } from "@/lib/types";
 import { PipelineError } from "@/lib/url-resolver";
@@ -45,6 +43,8 @@ export async function POST(request: Request) {
   try {
     // Branch A: Direct MP3/MP4/WAV/M4A/MOV file upload (real Groq Whisper only)
     if (contentType.includes("multipart/form-data")) {
+      const length = Number(request.headers.get("content-length"));
+      if (!Number.isFinite(length) || length <= 0 || length > MAX_UPLOAD_BYTES+1024*1024) return errorResponse("validation","Multipart uploads require a known size no larger than 50 MB.",413);
       const formData = await request.formData();
       const file = formData.get("file");
       if (!(file instanceof File)) {
@@ -73,21 +73,8 @@ export async function POST(request: Request) {
         );
       }
 
-      const { allowed, rateLimit } = await checkIpDailyRunAvailable(ip);
-      if (!allowed) {
-        return errorResponse(
-          "rate_limit",
-          "Daily free limit reached (3/3 runs used today).",
-          429,
-          "Previously cached files remain free at $0.",
-          rateLimit
-        );
-      }
-
-      const { result, wasCached } = await runRealFileUploadExtraction(file);
-      const updatedLimit = wasCached
-        ? { ...rateLimit, cached_bypass: true }
-        : await recordSuccessfulIpDailyRun(ip);
+      const { result } = await runRealFileUploadExtraction(file, ip);
+      const updatedLimit = await getIpRateLimitStatus(ip);
 
       return NextResponse.json({
         ...result,
@@ -118,7 +105,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const rawUrl = body?.url?.trim();
+    const rawUrl = typeof body?.url === "string" ? body.url.trim() : "";
     if (!rawUrl) {
       return errorResponse(
         "validation",
@@ -127,36 +114,10 @@ export async function POST(request: Request) {
       );
     }
 
-    // Check daily free run limit BEFORE running, but DO NOT decrement until success
-    const { allowed, rateLimit } = await checkIpDailyRunAvailable(ip);
-
-    // Always allow cached $0 hits even when 0 free runs remain — runRealUrlExtraction
-    // checks cache first before hitting yt-dlp/Groq. If uncached & !allowed, reject cleanly.
-    const { result, wasCached } = await (async () => {
-      if (!allowed) {
-        // Resolve & check cache only so cached hits stay free without running uncached jobs
-        const { resolveVideoUrl } = await import("@/lib/url-resolver");
-        const { getCachedTranscriptByHash } = await import("@/lib/store");
-        const resolved = await resolveVideoUrl(rawUrl);
-        if (resolved.normalizedUrlHash) {
-          const cached = await getCachedTranscriptByHash(resolved.normalizedUrlHash);
-          if (cached) {
-            return { result: cached, wasCached: true };
-          }
-        }
-        throw new PipelineError(
-          "rate_limit",
-          "You've used all 3 free runs for today.",
-          429,
-          "Previously cached videos remain free at $0, or try again tomorrow."
-        );
-      }
-      return runRealUrlExtraction(rawUrl);
-    })();
-
-    const updatedLimit = wasCached
-      ? { ...rateLimit, cached_bypass: true }
-      : await recordSuccessfulIpDailyRun(ip);
+    // Pipeline reserves uncached runs and increments only after success.
+    const { result, wasCached } = await runRealUrlExtraction(rawUrl, ip);
+    const currentLimit = await getIpRateLimitStatus(ip);
+    const updatedLimit = wasCached ? { ...currentLimit, cached_bypass: true } : currentLimit;
 
     return NextResponse.json({
       ...result,
@@ -173,9 +134,7 @@ export async function POST(request: Request) {
         currentLimit
       );
     }
-    const message =
-      err instanceof Error ? err.message : "Failed to extract video transcript.";
-    console.error("[scriptx:/api/extract] unexpected error:", err);
-    return errorResponse("audio_extraction", message, 500, undefined, currentLimit);
+    console.error("[scriptx:/api/extract] unexpected extraction failure");
+    return errorResponse("audio_extraction", "Unexpected extraction failure.", 500, undefined, currentLimit);
   }
 }

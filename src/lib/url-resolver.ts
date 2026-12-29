@@ -42,6 +42,9 @@ const MAX_REDIRECT_HOPS = 10;
 
 async function followRedirectsSafe(startUrl: string): Promise<string> {
   let currentUrl = startUrl;
+  const initialPlatform = detectPlatform(startUrl);
+  const visited = new Set<string>();
+  const deadline = Date.now() + 20_000;
 
   for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
     let parsed: URL;
@@ -64,7 +67,7 @@ async function followRedirectsSafe(startUrl: string): Promise<string> {
       );
     }
 
-    if (!isSupportedHost(parsed.hostname)) {
+    if (!isSupportedHost(parsed.hostname) || detectPlatform(currentUrl) !== initialPlatform || parsed.username || parsed.password || parsed.port) {
       throw new PipelineError(
         "url_resolution",
         `Redirect target host (${parsed.hostname}) is not a supported video platform.`,
@@ -72,8 +75,12 @@ async function followRedirectsSafe(startUrl: string): Promise<string> {
       );
     }
 
+    if (visited.has(currentUrl)) throw new PipelineError("url_resolution", "Redirect loop detected.", 422);
+    visited.add(currentUrl);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new PipelineError("url_resolution", "Link resolution timed out.", 504);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+    const timer = setTimeout(() => controller.abort(), Math.min(12_000, remaining));
 
     try {
       const response = await fetch(currentUrl, {
@@ -100,11 +107,11 @@ async function followRedirectsSafe(startUrl: string): Promise<string> {
       if (status >= 300 && status < 400) {
         const location = response.headers.get("location");
         if (!location) {
-          return currentUrl;
+          throw new PipelineError("url_resolution", "Platform redirect had no destination.", 422);
         }
         const nextUrl = new URL(location, currentUrl).toString();
-        if (nextUrl === currentUrl) {
-          return currentUrl;
+        if (nextUrl === currentUrl || visited.has(nextUrl)) {
+          throw new PipelineError("url_resolution", "Redirect loop detected.", 422);
         }
         currentUrl = nextUrl;
         continue;
@@ -114,19 +121,17 @@ async function followRedirectsSafe(startUrl: string): Promise<string> {
       return currentUrl;
     } catch (err) {
       if (err instanceof PipelineError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
       throw new PipelineError(
         "url_resolution",
-        "Could not resolve short link redirects from the platform.",
-        502,
-        msg
+        controller.signal.aborted ? "Link resolution timed out." : "Could not resolve short link redirects from the platform.",
+        controller.signal.aborted ? 504 : 502
       );
     } finally {
       clearTimeout(timer);
     }
   }
 
-  return currentUrl;
+  throw new PipelineError("url_resolution", "Too many redirects.", 422);
 }
 
 /**

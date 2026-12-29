@@ -4,6 +4,7 @@ import {
   getPacingVerdict,
 } from "./demo-data";
 import { cleanEnv } from "./env";
+import { isProviderUsable } from "./runtime-policy";
 import type {
   RemixScript,
   TranscriptSegment,
@@ -17,7 +18,7 @@ function getLlmProvider(): {
   model: string;
 } | null {
   const groqKey = cleanEnv("GROQ_API_KEY");
-  if (groqKey) {
+  if (groqKey && isProviderUsable("groq")) {
     return {
       endpoint: "https://api.groq.com/openai/v1/chat/completions",
       apiKey: groqKey,
@@ -25,7 +26,7 @@ function getLlmProvider(): {
     };
   }
   const openaiKey = cleanEnv("OPENAI_API_KEY");
-  if (openaiKey) {
+  if (openaiKey && isProviderUsable("openai")) {
     return {
       endpoint: "https://api.openai.com/openai/v1/chat/completions",
       apiKey: openaiKey,
@@ -191,6 +192,7 @@ export async function analyzeTranscriptWithLLM(params: {
         ],
       }),
       cache: "no-store",
+      signal: AbortSignal.timeout(45_000),
     });
 
     if (!response.ok) {
@@ -217,7 +219,7 @@ export async function analyzeTranscriptWithLLM(params: {
       usedLlm: true,
     };
   } catch (err) {
-    console.error("[scriptx:analyze] LLM analysis fallback to real-transcript heuristic:", err);
+    console.warn("[scriptx:analyze] LLM analysis unavailable; using measured transcript heuristic.");
     return {
       analysis: buildTranscriptBasedAnalysis(
         params.fullText,
@@ -252,9 +254,9 @@ export async function generateRemixesWithLLM(params: {
     }
     throw new PipelineError(
       "remix",
-      "No LLM API key is configured for AI script remixing.",
+      "AI remix calls are disabled or their provider key is missing.",
       503,
-      "Set GROQ_API_KEY or OPENAI_API_KEY on the server to generate original AI script remixes."
+      "Owner must enable an approved provider explicitly; paid OpenAI fallback is not automatic."
     );
   }
 
@@ -294,6 +296,7 @@ export async function generateRemixesWithLLM(params: {
       ],
     }),
     cache: "no-store",
+    signal: AbortSignal.timeout(45_000),
   });
 
   if (!response.ok) {
