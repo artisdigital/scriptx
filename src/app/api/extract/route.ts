@@ -10,8 +10,9 @@ import {
 } from "@/lib/store";
 import type { ApiErrorPayload, PipelineStage } from "@/lib/types";
 import { PipelineError } from "@/lib/url-resolver";
+import { takePipelineSlot } from "@/lib/runtime-policy";
 
-const ALLOWED_EXTENSIONS = new Set([".mp3", ".mp4", ".wav", ".m4a", ".webm", ".mov"]);
+const ALLOWED_EXTENSIONS = new Set([".mp3", ".mp4", ".wav", ".m4a", ".webm", ".mov", ".aac", ".ogg", ".flac"]);
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 function errorResponse(
@@ -40,11 +41,14 @@ export async function POST(request: Request) {
   const ip = extractClientIp(request);
   const contentType = request.headers.get("content-type") || "";
 
+  let releaseUpload:(()=>void)|null=null;
   try {
     // Branch A: Direct MP3/MP4/WAV/M4A/MOV file upload (real Groq Whisper only)
     if (contentType.includes("multipart/form-data")) {
       const length = Number(request.headers.get("content-length"));
       if (!Number.isFinite(length) || length <= 0 || length > MAX_UPLOAD_BYTES+1024*1024) return errorResponse("validation","Multipart uploads require a known size no larger than 50 MB.",413);
+      releaseUpload=takePipelineSlot();
+      if(!releaseUpload)return errorResponse("audio_extraction","Extractor busy. Retry when the current job finishes.",503);
       const formData = await request.formData();
       const file = formData.get("file");
       if (!(file instanceof File)) {
@@ -73,7 +77,7 @@ export async function POST(request: Request) {
         );
       }
 
-      const { result } = await runRealFileUploadExtraction(file, ip);
+      const { result } = await runRealFileUploadExtraction(file, ip, true);
       const updatedLimit = await getIpRateLimitStatus(ip);
 
       return NextResponse.json({
@@ -83,6 +87,7 @@ export async function POST(request: Request) {
     }
 
     // Branch B: JSON body — either explicit `demoId` OR real user-pasted `url`
+    const jsonLength=Number(request.headers.get("content-length"));if(!Number.isFinite(jsonLength)||jsonLength<=0||jsonLength>16384)return errorResponse("validation","JSON request too large or has no known size.",413);
     const body = (await request.json().catch(() => null)) as {
       url?: string;
       demoId?: string;
@@ -109,7 +114,7 @@ export async function POST(request: Request) {
     if (!rawUrl) {
       return errorResponse(
         "validation",
-        "Paste a TikTok, Instagram Reels, YouTube Shorts, or Facebook URL.",
+        "Paste a supported public video URL or HTTPS media file.",
         400
       );
     }
@@ -136,5 +141,6 @@ export async function POST(request: Request) {
     }
     console.error("[scriptx:/api/extract] unexpected extraction failure");
     return errorResponse("audio_extraction", "Unexpected extraction failure.", 500, undefined, currentLimit);
-  }
+  } finally { releaseUpload?.(); }
+
 }

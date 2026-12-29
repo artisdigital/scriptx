@@ -1,0 +1,68 @@
+// Deterministic SSRF, canonical identity, resource and local media checks.
+// No real public media downloads or provider API calls.
+const assert=require("node:assert/strict"), fs=require("node:fs"), path=require("node:path"),ts=require("typescript"),http=require("node:http"),net=require("node:net"),{Readable,Writable}=require("node:stream"),{pipeline}=require("node:stream/promises");
+require.extensions[".ts"]=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText,f);
+const safety=require("../src/lib/safe-http.ts"), urls=require("../src/lib/url-utils.ts"), media=require("../src/lib/media-extractor.ts"), runtime=require("../src/lib/runtime-policy.ts"), store=require("../src/lib/store.ts");
+const fixture=process.argv[2];if(!fixture)throw Error("usage: node tests/safe-platforms.cjs <owned fixture.mp4>");
+const answers=(...values)=>async()=>values.map(address=>({address,family:net.isIP(address)}));
+const expectId=(url,p,id)=>{const i=urls.extractCanonicalIdentity(url);assert.equal(i.platform,p);assert.equal(i.videoId,id);return i;};
+(async()=>{
+ expectId("https://www.tiktok.com/@example/video/1234567890123456789","tiktok","1234567890123456789");
+ expectId("https://youtube.com/shorts/AbCdEf12345","youtube","AbCdEf12345");
+ expectId("https://instagram.com/reel/AbCdEf/","instagram","AbCdEf");
+ expectId("https://www.facebook.com/reel/123456","facebook","123456");
+ expectId("https://twitter.com/example/status/123456789","x","123456789");
+ expectId("https://www.reddit.com/r/example/comments/abc123/title/","reddit","post:abc123");
+ expectId("https://v.redd.it/abc123","reddit","media:abc123");
+ expectId("https://player.vimeo.com/video/98765","vimeo","98765");
+ expectId("https://rumble.com/vabc123-example.html","rumble","page:vabc123");
+ expectId("https://rumble.com/embed/vabc123/","rumble","embed:vabc123");
+ expectId("https://clips.twitch.tv/ExampleClipSlug","twitch","clip:ExampleClipSlug");
+ expectId("https://www.twitch.tv/videos/123456","twitch","vod:123456");
+ expectId("https://media.example.org/sample.mp4?signature=secret","direct",null);
+ for(const u of ["https://x.com/example/status/123/video/2","https://x.com/profile","https://vimeo.com/channels/test","https://twitch.tv/livechannel","https://example.org/page"])assert.throws(()=>urls.extractCanonicalIdentity(u));
+ assert.equal(urls.detectPlatform("https://x.com.evil.example/status/123"),null);
+ assert.equal(urls.detectPlatform("file:///etc/passwd"),null);
+ for(const platform of ["tiktok","youtube","instagram","facebook","x","reddit","vimeo","rumble","twitch"])assert(!/generic|default|all/i.test(media.mediaExtractorSelector(platform)));
+ assert.throws(()=>media.mediaExtractorSelector("direct"));
+ console.log("PASS exact canonical identity for nine named platforms and direct media; cross-type identity separation/live/profile/ambiguous multi-video rejected.");
+ for(const ip of ["0.0.0.0","10.1.2.3","127.0.0.1","100.64.0.1","169.254.169.254","172.16.0.1","192.168.1.1","192.0.2.1","198.18.0.1","198.51.100.1","203.0.113.3","224.1.2.3","255.255.255.255","168.63.129.16"])assert.equal(safety.publicIPv4(ip),false,ip);
+ for(const ip of ["::1","::","::ffff:127.0.0.1","fc00::1","fe80::1","2001:db8::1","2002::1","3fff::1","ff00::1"])assert.equal(safety.publicIPv6(ip),false,ip);
+ assert(safety.publicIPv4("8.8.8.8"));assert(safety.publicIPv6("2606:4700:4700::1111"));
+ assert.equal(await safety.resolvePublicIPv4("public.example",answers("8.8.8.8","2606:4700:4700::1111")),"8.8.8.8");
+ await assert.rejects(()=>safety.resolvePublicIPv4("mixed.example",answers("8.8.8.8","127.0.0.1")),/nonpublic/);
+ await assert.rejects(()=>safety.resolvePublicIPv4("mixed.example",answers("8.8.8.8","::1")),/nonpublic/);
+ await assert.rejects(()=>safety.resolvePublicIPv4("v6.example",answers("2606:4700:4700::1111")),/IPv6-only/);
+ for(const u of ["https://127.0.0.1/a","https://2130706433/a","https://0x7f000001/a","http://169.254.169.254/","https://[::1]/","https://user:pass@public.example/","https://public.example:8080/","file:///etc/passwd","ftp://public.example/","https://metadata.google.internal/"])assert.throws(()=>safety.validatePublicUrl(u),u);
+ console.log("PASS private, reserved, mapped/IPv6, decimal/hex IP, metadata, mixed DNS, bad scheme/credentials/port blocked; public IPv4 pinned.");
+ let hops=0;
+ const redirect=location=>({statusCode:302,headers:{location},destroy(){}});
+ await assert.rejects(()=>safety.safeFollow("https://public.example/a",{requestForTest:async()=>{hops++;return redirect("https://127.0.0.1/secret");}}),/Nonpublic|Unsupported/);assert.equal(hops,1);
+ hops=0;await assert.rejects(()=>safety.safeFollow("https://public.example/a",{requestForTest:async()=>{hops++;return redirect("https://public.example/a");}}),/loop/);assert.equal(hops,1);
+ await assert.rejects(()=>safety.safeFollow("https://public.example/a",{httpsOnly:true,requestForTest:async()=>redirect("http://public.example/a")}),/Unsupported/);
+ console.log("PASS manual redirects reject private targets, downgrade and looping URLs before next request.");
+ await safety.withRestrictedProxy(async(proxy)=>{
+   const u=new URL(proxy);
+   const status=await new Promise((resolve,reject)=>{const r=http.request({host:u.hostname,port:u.port,path:"http://mixed.example/a",method:"GET"},res=>{res.resume();resolve(res.statusCode)});r.on("error",reject);r.end();});
+   assert.equal(status,403);
+   const connectStatus=await new Promise((resolve,reject)=>{const s=net.connect(+u.port,u.hostname,()=>s.write("CONNECT mixed.example:443 HTTP/1.1\r\nHost: mixed.example:443\r\n\r\n"));s.once("data",buf=>{resolve(buf.toString().split("\r\n")[0]);s.destroy();});s.on("error",reject);});
+   assert.match(connectStatus,/403/);
+ },answers("8.8.8.8","127.0.0.1"));
+ console.log("PASS actual loopback proxy HTTP and CONNECT deny mixed/private DNS before any remote dialing.");
+ const diag=await media.getRuntimeDiagnostics();
+ if(diag.yt_dlp_path){let attempted=0;await safety.withRestrictedProxy(async(proxy)=>{await assert.rejects(()=>media.runBoundedCommand(diag.yt_dlp_path,["--simulate","--ignore-config","--no-cache-dir","--proxy",proxy,"--retries","0","--socket-timeout","3","--","https://www.youtube.com/watch?v=AbCdEf12345"],15000));},async()=>{attempted++;return [{address:"127.0.0.1",family:4}];});assert(attempted>0);console.log("PASS actual yt-dlp metadata-only command reached restricted proxy and private DNS was blocked.");}
+ await assert.rejects(()=>pipeline(Readable.from([Buffer.alloc(8),Buffer.alloc(8)]),safety.byteLimiter(10),new Writable({write(_b,_e,cb){cb();}})),/exceeds/);
+ console.log("PASS streaming byte cap aborts oversized response.");
+ for(const text of ["#EXTM3U\nhttps://example.org/movie.ts","ffconcat version 1.0\nfile /etc/passwd","<html>not media</html>"])assert.throws(()=>media.localDemuxer(Buffer.from(text)),/Unsupported/);
+ const source=new File([fs.readFileSync(fixture)],"owned.mp4",{type:"video/mp4"});
+ const normalized=await media.normalizeUploadToAudio(source);
+ assert(normalized.audioEvidence.activeSeconds>0);assert(normalized.audioBuffer.length>500);
+ const spoof=new File([Buffer.from("#EXTM3U\nhttps://public.example/video.ts")],"spoof.mp4",{type:"video/mp4"});
+ await assert.rejects(()=>media.normalizeUploadToAudio(spoof),/Unsupported media signature/);
+ console.log("PASS actual owned FFmpeg local demuxer decode; disguised playlist/concat/HTML rejected.");
+ const release=runtime.takePipelineSlot();assert(release);assert.equal(runtime.takePipelineSlot(),null);release();const again=runtime.takePipelineSlot();assert(again);again();
+ const job={id:"qa-job",access_token:"a".repeat(72),status:"completed",created_at:new Date().toISOString(),total_urls:0,completed_urls:0,failed_urls:0,cached_hits:0,items:[]};store.saveBatchJob(job);
+ assert.equal(store.getBatchJob("qa-job","wrong"),undefined);assert(store.getBatchJob("qa-job","a".repeat(72)));assert.equal(store.publicBatchJob(job).access_token,undefined);
+ console.log("PASS whole pipeline single admission and opaque batch access token.");
+ console.log("ALL SAFE PLATFORM REGRESSIONS PASS — no public media download/provider calls.");
+})().catch(e=>{console.error(e);process.exitCode=1;});

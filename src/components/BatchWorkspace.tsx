@@ -31,6 +31,7 @@ export function BatchWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<BatchJob | null>(null);
+  const [jobAccessToken,setJobAccessToken]=useState("");
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
 
   const parsedUrls = useMemo(() => parseBatchInput(rawUrls), [rawUrls]);
@@ -43,7 +44,7 @@ export function BatchWorkspace() {
     }
     const interval = setInterval(async () => {
       try {
-        const res = await fetch(`/api/batch/${job.id}`);
+        const res = await fetch(`/api/batch/${job.id}`,{headers:{"X-Batch-Token":jobAccessToken}});
         if (res.ok) {
           const data = (await res.json()) as { job?: BatchJob };
           if (data.job) setJob(data.job);
@@ -54,12 +55,12 @@ export function BatchWorkspace() {
     }, 450);
 
     return () => clearInterval(interval);
-  }, [job]);
+  }, [job,jobAccessToken]);
 
   const handleStartBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (parsedUrls.length === 0) {
-      setError("Paste at least one TikTok, Instagram Reels, YouTube Shorts, or Facebook URL.");
+      setError("Paste at least one supported public platform URL.");
       return;
     }
     if (overLimit) {
@@ -78,7 +79,7 @@ export function BatchWorkspace() {
         body: JSON.stringify({ urls: parsedUrls }),
       });
       const rawText = await res.text();
-      let data: { job?: BatchJob; error?: string } | null = null;
+      let data: { job?: BatchJob; error?: string; access_token?:string } | null = null;
       try {
         data = JSON.parse(rawText);
       } catch {
@@ -87,6 +88,7 @@ export function BatchWorkspace() {
       if (!res.ok || !data?.job) {
         throw new Error(data?.error || `Failed to enqueue batch job (HTTP ${res.status}).`);
       }
+      setJobAccessToken(data.access_token||"");
       setJob(data.job);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start batch run.");

@@ -48,9 +48,9 @@ const DEFAULT_SAMPLES: SamplePreset[] = [
 ];
 
 export function ScriptXStudio({
-  headline = "Dissect any viral short in seconds.",
+  headline = "Analyze public video and audio.",
   subheadline = "Paste a TikTok, Instagram Reels, YouTube Shorts, or Facebook link—or drop an MP3/MP4 clip—for word-level transcripts, 0–3s hook scoring, pacing telemetry, and instant script remixes.",
-  placeholder = "Paste TikTok, Reels, YouTube Shorts, or Facebook URL...",
+  placeholder = "Paste a supported public video or HTTPS media file URL...",
   samples = DEFAULT_SAMPLES,
 }: ScriptXStudioProps) {
   const [urlInput, setUrlInput] = useState("");
@@ -321,7 +321,7 @@ export function ScriptXStudio({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".mp3,.mp4,.wav,.m4a,.mov,.webm"
+            accept=".mp3,.mp4,.wav,.m4a,.mov,.webm,.aac,.ogg,.flac"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];

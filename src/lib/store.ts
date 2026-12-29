@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { cleanEnv } from "./env";
 import { extractCanonicalIdentity } from "./url-utils";
 import { isQualityStampedTranscript, TRANSCRIPT_QUALITY_VERSION } from "./transcript-quality";
@@ -228,7 +228,7 @@ function isDemoOrInvalidRecord(record: {
 }
 
 function verifiedCacheIdentity(candidate: ScriptXResult, requestedHash: string): boolean {
-  if (isDemoOrInvalidRecord(candidate) || candidate.platform === "upload" || candidate.normalized_url_hash !== requestedHash || !candidate.canonical_url || !candidate.analysis?.hook || !Array.isArray(candidate.segments) || !isQualityStampedTranscript(candidate)) return false;
+  if (isDemoOrInvalidRecord(candidate) || (candidate.platform === "upload" || candidate.platform === "direct") || candidate.normalized_url_hash !== requestedHash || !candidate.canonical_url || !candidate.analysis?.hook || !Array.isArray(candidate.segments) || !isQualityStampedTranscript(candidate)) return false;
   try { const i=extractCanonicalIdentity(candidate.canonical_url); return i.platform===candidate.platform && !!i.cacheKey && hashVerifiedIdentity(i.cacheKey)===requestedHash; }
   catch { return false; }
 }
@@ -377,17 +377,19 @@ export function saveHookToVault(
   return created;
 }
 
-export function getBatchJob(jobId: string): BatchJob | undefined {
-  return getMemoryStore().batchJobs.get(jobId);
+function pruneBatchJobs(){
+  const jobs=getMemoryStore().batchJobs;const cutoff=Date.now()-30*60_000;
+  for(const [id,job] of jobs)if(job.status!=="queued"&&job.status!=="processing"&&Date.parse(job.created_at)<cutoff)jobs.delete(id);
+  return jobs;
 }
-
-export function saveBatchJob(job: BatchJob): void {
-  const jobs=getMemoryStore().batchJobs; jobs.set(job.id,job);
+export function getBatchJob(jobId:string,token:string):BatchJob|undefined {
+  const job=pruneBatchJobs().get(jobId);const expected=job?.access_token;
+  if(!job||!expected||!token||!/^[0-9a-f-]{72}$/i.test(token)||expected.length!==token.length||!timingSafeEqual(Buffer.from(expected),Buffer.from(token)))return undefined;
+  return job;
+}
+export function publicBatchJob(job:BatchJob):BatchJob { const {access_token,...safe}=job;return safe; }
+export function saveBatchJob(job:BatchJob):void {
+  const jobs=pruneBatchJobs();jobs.set(job.id,job);
   if(jobs.size>MAX_BATCH_JOBS){for(const [id,value] of jobs){if(id!==job.id&&value.status!=="queued"&&value.status!=="processing"){jobs.delete(id);break;}}}
 }
-
-export function listBatchJobs(): BatchJob[] {
-  return Array.from(getMemoryStore().batchJobs.values()).sort((a, b) =>
-    b.created_at.localeCompare(a.created_at)
-  );
-}
+export function listBatchJobs():BatchJob[]{return Array.from(pruneBatchJobs().values()).sort((a,b)=>b.created_at.localeCompare(a.created_at));}

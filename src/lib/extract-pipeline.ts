@@ -4,8 +4,8 @@ import {
   analyzeTranscriptWithLLM,
   generateRemixesWithLLM,
 } from "./llm-client";
-import { extractAudioAndMetadataWithYtDlp, normalizeUploadToAudio } from "./media-extractor";
-import { isProviderUsable } from "./runtime-policy";
+import { extractAudioAndMetadataWithYtDlp, normalizeUploadToAudio, normalizeDirectUrlToAudio } from "./media-extractor";
+import { isProviderUsable, takePipelineSlot } from "./runtime-policy";
 import {
   getCachedTranscriptByHash,
   newId,
@@ -26,7 +26,7 @@ import {
   PipelineError,
   resolveVideoUrl,
 } from "./url-resolver";
-import { extractCanonicalIdentity } from "./url-utils";
+import { detectPlatform, extractCanonicalIdentity } from "./url-utils";
 import { isQualityStampedTranscript } from "./transcript-quality";
 
 interface WorkerResponse {
@@ -121,6 +121,11 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
   result: ScriptXResult;
   wasCached: boolean;
 }> {
+  if(detectPlatform(rawUrl)==="direct")return runPrivateAudioExtraction(()=>normalizeDirectUrlToAudio(rawUrl),clientIp,"direct","Public media file");
+  const releasePipeline=takePipelineSlot();
+  if(!releasePipeline)throw new PipelineError("audio_extraction","Extractor busy. Retry when the current job finishes.",503);
+  let release: (()=>void)|null=null;
+  try {
   // 1. Resolve short links & redirects server-side
   const resolved = await resolveVideoUrl(rawUrl);
 
@@ -133,11 +138,10 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
   }
 
   const configuredWorkerUrl = cleanEnv("WORKER_URL");
-  const remoteEnabled = Boolean(configuredWorkerUrl && cleanEnv("WORKER_SHARED_SECRET") && cleanEnv("SCRIPTX_ENABLE_REMOTE_WORKER") === "true" && /^https:\/\//i.test(configuredWorkerUrl));
-  if (!remoteEnabled && !isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503,"Owner must enable an approved provider explicitly; paid fallback is off.");
-  const release = await reserveIpDailyRun(clientIp);
-  if (!release) throw new PipelineError("rate_limit","Daily free run limit reached; cached public videos remain available.",429);
-  try {
+  const remoteEnabled = false; // External workers require the same verified egress guard before enablement.
+  if (!isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503,"Owner must enable an approved provider explicitly; paid fallback is off.");
+  release=await reserveIpDailyRun(clientIp);
+  if(!release)throw new PipelineError("rate_limit","Daily free run limit reached; cached public videos remain available.",429);
   // 3. Extract real audio + metadata + Whisper word-level transcription
   let transcriptionModel: string | undefined;
   let transcriptionQuality: ScriptXResult["transcription_quality"];
@@ -287,25 +291,23 @@ export async function runRealUrlExtraction(rawUrl: string, clientIp: string): Pr
 
   await recordSuccessfulIpDailyRun(clientIp);
   return { result, wasCached: false };
-  } finally { release(); }
+  } finally { release?.(); releasePipeline(); }
 }
 
-export async function runRealFileUploadExtraction(file: File, clientIp: string): Promise<{
+async function runPrivateAudioExtraction(normalize:()=>ReturnType<typeof normalizeUploadToAudio>, clientIp:string, kind:"upload"|"direct", cleanTitle:string, slotHeld=false): Promise<{
   result: ScriptXResult;
   wasCached: boolean;
 }> {
   if (!isProviderUsable("groq") && !isProviderUsable("openai")) throw new PipelineError("transcription","Live transcription is disabled or its approved provider key is missing.",503);
-  const release=await reserveIpDailyRun(clientIp);
-  if(!release)throw new PipelineError("rate_limit","Daily free run limit reached.",429);
+  const releasePipeline=slotHeld?()=>{}:takePipelineSlot();
+  if(!releasePipeline)throw new PipelineError("audio_extraction","Extractor busy. Retry when the current job finishes.",503);
+  let release:(()=>void)|null=null;
   try {
-  // Private uploads do not enter a shared transcript cache or persistent Supabase table.
-  const audio=await normalizeUploadToAudio(file);
-  const fileHash = sha256Hex(Buffer.concat([Buffer.from("upload-audio:"), audio.audioBuffer]));
-
-  const cleanTitle =
-    file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim() ||
-    "Uploaded Media Clip";
-
+  release=await reserveIpDailyRun(clientIp);
+  if(!release)throw new PipelineError("rate_limit","Daily free run limit reached.",429);
+  // Private uploads/direct signed files are not cached or persisted in shared records.
+  const audio=await normalize();
+  const fileHash = kind==="upload" ? sha256Hex(audio.audioBuffer) : "";
   const transcription = await transcribeAudioWithGroq({
     audioBuffer: audio.audioBuffer,
     filename: audio.audioFilename,
@@ -341,13 +343,13 @@ export async function runRealFileUploadExtraction(file: File, clientIp: string):
   const result: ScriptXResult = {
     id: newId(),
     normalized_url_hash: fileHash,
-    cache_key: `upload:${fileHash.slice(0, 16)}`,
-    video_id: fileHash.slice(0, 16),
+    cache_key: kind==="upload"?`upload:${fileHash.slice(0,16)}`:undefined,
+    video_id:kind==="upload"?fileHash.slice(0,16):null,
     source_url: null,
     canonical_url: null,
-    platform: "upload",
+    platform:kind,
     title: cleanTitle,
-    author_handle: "@local_upload",
+    author_handle:kind==="upload"?"@local_upload":"@public_media",
     duration_seconds: transcription.durationSeconds,
     language: transcription.language,
     transcription_model: transcription.model,
@@ -365,5 +367,10 @@ export async function runRealFileUploadExtraction(file: File, clientIp: string):
 
   await recordSuccessfulIpDailyRun(clientIp);
   return { result, wasCached: false };
-  } finally { release(); }
+  } finally { release?.(); releasePipeline(); }
+}
+
+export async function runRealFileUploadExtraction(file:File,clientIp:string,slotHeld=false){
+  const title=file.name.replace(/\.[^.]+$/,"").replace(/[_-]+/g," ").trim()||"Uploaded Media Clip";
+  return runPrivateAudioExtraction(()=>normalizeUploadToAudio(file),clientIp,"upload",title,slotHeld);
 }

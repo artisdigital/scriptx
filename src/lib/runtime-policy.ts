@@ -20,3 +20,11 @@ export async function tryMediaSlot<T>(fn: () => Promise<T>): Promise<T | null> {
   try { return await fn(); }
   finally { state.__scriptxActiveMedia = Math.max(0, (state.__scriptxActiveMedia || 1) - 1); }
 }
+
+/** Separate admission gate spans media download, speech recognition and analysis. */
+const pipelineState=globalThis as typeof globalThis & {__scriptxActivePipeline?:boolean};
+export function takePipelineSlot(): (()=>void)|null {
+  if(pipelineState.__scriptxActivePipeline)return null;
+  pipelineState.__scriptxActivePipeline=true;let released=false;
+  return ()=>{if(!released){released=true;pipelineState.__scriptxActivePipeline=false;}};
+}

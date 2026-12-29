@@ -1,10 +1,11 @@
 import type { Platform } from "./types";
 
-const PLATFORM_HOSTS: Record<Exclude<Platform, "upload">, string[]> = {
+const PLATFORM_HOSTS: Record<Exclude<Platform, "upload"|"direct">, string[]> = {
   tiktok: ["tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "m.tiktok.com"],
   instagram: ["instagram.com", "instagr.am", "m.instagram.com"],
   youtube: ["youtube.com", "youtu.be", "m.youtube.com"],
   facebook: ["facebook.com", "fb.watch", "m.facebook.com", "web.facebook.com", "fb.com"],
+  x: ["x.com","twitter.com","mobile.twitter.com"], reddit:["reddit.com","old.reddit.com","redd.it","v.redd.it"], vimeo:["vimeo.com","player.vimeo.com"], rumble:["rumble.com"], twitch:["twitch.tv","clips.twitch.tv","m.twitch.tv"],
 };
 
 export interface CanonicalIdentity {
@@ -22,6 +23,7 @@ export function detectPlatform(rawUrl: string): Exclude<Platform, "upload"> | nu
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.port) {
       return null;
     }
+    if(parsed.protocol==="https:" && /\.(?:mp4|mp3|wav|m4a|webm|mov|aac|ogg|flac|m3u8)$/i.test(parsed.pathname))return "direct";
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     for (const [platform, domains] of Object.entries(PLATFORM_HOSTS) as [
       Exclude<Platform, "upload">,
@@ -59,6 +61,42 @@ export function extractCanonicalIdentity(rawUrl: string): CanonicalIdentity {
     throw new Error(
       "Unsupported URL. Paste a valid TikTok, Instagram Reels, YouTube Shorts, or Facebook video link."
     );
+  }
+
+  if(platform==="direct")return {platform,videoId:null,canonicalUrl:trimmed,cacheKey:null,needsRedirectResolution:false};
+  const canonical=(videoId:string,canonicalUrl:string):CanonicalIdentity=>({platform,videoId,canonicalUrl,cacheKey:platform+":"+videoId,needsRedirectResolution:false});
+  if(platform==="x"){
+    const m=path.match(/^\/(?:([A-Za-z0-9_]{1,30})|i\/web)\/status\/(\d+)$/i);
+    if(m)return canonical(m[2],"https://x.com/"+(m[1]||"i/web")+"/status/"+m[2]);
+  }
+  if(platform==="reddit"){
+    const post=path.match(/^\/(?:r\/[^/]+\/)?comments\/([a-z0-9]+)(?:\/.*)?$/i);
+    if(post)return canonical("post:"+post[1].toLowerCase(),"https://www.reddit.com/comments/"+post[1].toLowerCase()+"/");
+    const media=host==="v.redd.it"&&path.match(/^\/([a-z0-9]+)$/i);
+    if(media)return canonical("media:"+media[1],"https://v.redd.it/"+media[1]);
+  }
+  if(platform==="vimeo"){
+    const m=path.match(/^\/(?:video\/)?(\d+)$/);
+    if(m)return canonical(m[1],"https://vimeo.com/"+m[1]);
+  }
+  if(platform==="rumble"){
+    const m=path.match(/^\/(v[a-z0-9]+)(?:-[a-z0-9-]+)?\.html$/i);
+    if(m)return canonical("page:"+m[1].toLowerCase(),"https://rumble.com"+path);
+    const embed=path.match(/^\/embed\/(v[a-z0-9]+)$/i);
+    if(embed)return canonical("embed:"+embed[1].toLowerCase(),"https://rumble.com/embed/"+embed[1]);
+  }
+  if(platform==="twitch"){
+    const clip=host==="clips.twitch.tv"?path.match(/^\/([A-Za-z0-9_-]+)$/):path.match(/^\/[^/]+\/clip\/([A-Za-z0-9_-]+)$/);
+    if(clip)return canonical("clip:"+clip[1],"https://clips.twitch.tv/"+clip[1]);
+    const vod=path.match(/^\/videos\/(\d+)$/);
+    if(vod)return canonical("vod:"+vod[1],"https://www.twitch.tv/videos/"+vod[1]);
+  }
+  if(["x","reddit","vimeo","rumble","twitch"].includes(platform)) {
+    // Reddit's recognized share route/short host can be explicitly resolved;
+    // everything else must be an identifiable post/VOD/clip rather than a feed.
+    const share=platform==="reddit"&&(host==="redd.it"||/^\/r\/[^/]+\/s\/[A-Za-z0-9]+$/.test(path));
+    if(!share)throw new Error("Unsupported post, live stream, channel or profile URL.");
+    return {platform,videoId:null,canonicalUrl:trimmed,cacheKey:null,needsRedirectResolution:true};
   }
 
   if (platform === "tiktok") {
@@ -225,9 +263,15 @@ export function getPlatformLabel(platform: Platform | "unknown"): string {
     case "instagram":
       return "Instagram Reels";
     case "youtube":
-      return "YouTube Shorts";
+      return "YouTube";
     case "facebook":
       return "Facebook";
+    case "x": return "X / Twitter";
+    case "reddit": return "Reddit";
+    case "vimeo": return "Vimeo";
+    case "rumble": return "Rumble";
+    case "twitch": return "Twitch";
+    case "direct": return "Public media file";
     case "upload":
       return "Direct Upload";
     default:

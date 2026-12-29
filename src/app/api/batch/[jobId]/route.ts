@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
 import { exportBatchToCSV } from "@/lib/exporters";
-import { getBatchJob } from "@/lib/store";
+import { getBatchJob, publicBatchJob } from "@/lib/store";
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ jobId: string }> }
 ) {
   const { jobId } = await context.params;
-  const job = getBatchJob(jobId);
+  const job = getBatchJob(jobId,request.headers.get("x-batch-token")||"");
 
   if (!job) {
     return NextResponse.json({ error: "Batch job not found." }, { status: 404 });
@@ -25,5 +25,5 @@ export async function GET(
     });
   }
 
-  return NextResponse.json({ job });
+  return NextResponse.json({ job:publicBatchJob(job) });
 }

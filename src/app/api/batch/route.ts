@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { runRealUrlExtraction } from "@/lib/extract-pipeline";
-import { extractClientIp, listBatchJobs, newId, saveBatchJob } from "@/lib/store";
+import { extractClientIp, listBatchJobs, newId, saveBatchJob, publicBatchJob } from "@/lib/store";
 import type { BatchItem, BatchJob } from "@/lib/types";
 import { PipelineError } from "@/lib/url-resolver";
-import { detectPlatform } from "@/lib/url-utils";
+import { detectPlatform, extractCanonicalIdentity } from "@/lib/url-utils";
 
 const MAX_BATCH_URLS = 25;
 const MAX_CONCURRENCY = 1;
@@ -65,11 +65,13 @@ async function processBatchQueue(job: BatchJob, ip: string): Promise<void> {
 }
 
 export async function GET() {
-  return NextResponse.json({ jobs: listBatchJobs().slice(0, 10) });
+  return NextResponse.json({error:"Batch jobs require their private access token."},{status:403});
 }
 
 export async function POST(request: Request) {
   try {
+    if(listBatchJobs().some(j=>j.status==="queued"||j.status==="processing"))return NextResponse.json({error:"A batch job is already running."},{status:503});
+    const length=Number(request.headers.get("content-length"));if(!Number.isFinite(length)||length<=0||length>65536)return NextResponse.json({error:"Batch request is too large or has no known size."},{status:413});
     const body = (await request.json()) as { urls?: string[] };
     const rawUrls = Array.isArray(body.urls)
       ? body.urls.map((u) => String(u).trim()).filter(Boolean)
@@ -95,7 +97,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const items: BatchItem[] = rawUrls.map((url, index) => ({
+    const canonicalUrls=rawUrls.map(url=>{const i=extractCanonicalIdentity(url);if(i.platform==="direct")throw Error("Direct media files require the individual extraction workflow.");const u=new URL(i.canonicalUrl);if(i.needsRedirectResolution)u.search="";return u.href;});
+    const items: BatchItem[] = canonicalUrls.map((url, index) => ({
       id: newId(),
       position: index + 1,
       source_url: url,
@@ -106,6 +109,7 @@ export async function POST(request: Request) {
 
     const job: BatchJob = {
       id: newId(),
+      access_token:newId()+newId(),
       status: "queued",
       total_urls: items.length,
       completed_urls: 0,
@@ -115,10 +119,11 @@ export async function POST(request: Request) {
       created_at: new Date().toISOString(),
     };
 
+    if(listBatchJobs().some(j=>j.status==="queued"||j.status==="processing"))return NextResponse.json({error:"A batch job is already running."},{status:503});
     saveBatchJob(job);
     void processBatchQueue(job, extractClientIp(request));
 
-    return NextResponse.json({ job }, { status: 202 });
+    return NextResponse.json({job:publicBatchJob(job),access_token:job.access_token},{status:202});
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not enqueue batch job.";
     return NextResponse.json({ error: message, stage: "batch" }, { status: 400 });

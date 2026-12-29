@@ -1,4 +1,4 @@
-export type Platform = "tiktok" | "instagram" | "youtube" | "facebook" | "upload";
+export type Platform = "tiktok" | "instagram" | "youtube" | "facebook" | "x" | "reddit" | "vimeo" | "rumble" | "twitch" | "direct" | "upload";
 
 export type SectionLabel = "Hook" | "Setup" | "Payoff" | "CTA";
 
@@ -152,6 +152,7 @@ export interface BatchItem {
 
 export interface BatchJob {
   id: string;
+  access_token?: string;
   status: "queued" | "processing" | "completed" | "partial" | "failed";
   total_urls: number;
   completed_urls: number;
