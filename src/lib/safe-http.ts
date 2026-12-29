@@ -45,11 +45,11 @@ export function validatePublicUrl(raw:string,httpsOnly=false):URL{
   if(isIP(h)!==0&&!publicIPv4(h))throw new NetworkPolicyError("Nonpublic or unsupported address.");
   return u;
 }
-export async function resolvePublicIPv4(host:string,resolver:Lookup=DEFAULT_LOOKUP):Promise<string>{
+export async function resolvePublicIPv4(host:string,resolver:Lookup=DEFAULT_LOOKUP,timeoutMs=MAX_DNS_MS):Promise<string>{
   if(isIP(host)){if(!publicIPv4(host))throw new NetworkPolicyError("Nonpublic or unsupported address.");return host;}
   let timer:ReturnType<typeof setTimeout>|undefined;
   try{
-    const answers=await Promise.race([resolver(host),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new NetworkPolicyError("DNS lookup timed out.")),MAX_DNS_MS);})]);
+    const answers=await Promise.race([resolver(host),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new NetworkPolicyError("DNS lookup timed out.")),Math.max(1,Math.min(MAX_DNS_MS,timeoutMs)));})]);
     if(!answers.length||answers.some(a=>a.family===4?!publicIPv4(a.address):a.family===6?!publicIPv6(a.address):true))throw new NetworkPolicyError("DNS resolved to a nonpublic or reserved address.");
     const chosen=answers.find(a=>a.family===4);
     if(!chosen)throw new NetworkPolicyError("IPv6-only destinations are not supported.");
@@ -59,13 +59,16 @@ export async function resolvePublicIPv4(host:string,resolver:Lookup=DEFAULT_LOOK
 function matchesRemote(actual:string|undefined,pinned:string){return actual===pinned||actual==="::ffff:"+pinned;}
 function cleanHeaders(h:http.IncomingHttpHeaders){const out={...h};for(const name of ["connection","proxy-connection","proxy-authorization","upgrade","keep-alive","te","trailer"])delete out[name];return out;}
 async function pinnedRequest(u:URL,method:"GET"|"HEAD",resolver:Lookup=DEFAULT_LOOKUP,timeout=12000):Promise<IncomingMessage>{
-  const address=await resolvePublicIPv4(u.hostname,resolver);
+  const deadline=Date.now()+timeout;
+  const address=await resolvePublicIPv4(u.hostname,resolver,timeout);
+  if(Date.now()>=deadline)throw new NetworkPolicyError("Network request timed out.");
   return new Promise((resolve,reject)=>{
     const transport=u.protocol==="https:"?https:http;
     const req=transport.request({protocol:u.protocol,hostname:u.hostname,port:u.protocol==="https:"?443:80,path:u.pathname+u.search,method,
-      agent:false,family:4,lookup:(_h,_opts,cb)=>cb(null,address,4),headers:{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36","Accept":"*/*","Connection":"close"}},res=>resolve(res));
+      agent:false,family:4,lookup:(_h,_opts,cb)=>cb(null,address,4),headers:{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36","Accept":"*/*","Connection":"close"}},res=>{clearTimeout(hardTimer);resolve(res);});
     req.on("socket",s=>s.once("connect",()=>{if(!matchesRemote(s.remoteAddress,address))req.destroy(new NetworkPolicyError("Pinned connection mismatch."));}));
-    req.setTimeout(timeout,()=>req.destroy(new NetworkPolicyError("Network request timed out.")));req.on("error",reject);req.end();
+    const hardTimer=setTimeout(()=>req.destroy(new NetworkPolicyError("Network request timed out.")),Math.max(1,deadline-Date.now()));
+    req.setTimeout(timeout,()=>req.destroy(new NetworkPolicyError("Network request timed out.")));req.on("error",err=>{clearTimeout(hardTimer);reject(err);});req.end();
   });
 }
 export async function safeFollow(raw:string,options:{httpsOnly?:boolean;maxRedirects?:number;deadlineMs?:number;resolver?:Lookup;acceptRedirect?:(u:URL)=>boolean; requestForTest?:typeof pinnedRequest}={}):Promise<{response:IncomingMessage;url:URL}>{
@@ -76,6 +79,7 @@ export async function safeFollow(raw:string,options:{httpsOnly?:boolean;maxRedir
     if(options.acceptRedirect&&!options.acceptRedirect(url))throw new NetworkPolicyError("Unexpected redirect destination.");
     visited.add(url.href);
     const response=await (options.requestForTest||pinnedRequest)(url,"GET",options.resolver,Math.min(12000,Math.max(1,deadline-Date.now())));
+    if(Date.now()>=deadline){response.destroy();throw new NetworkPolicyError("Network request timed out.");}
     if(response.statusCode&&response.statusCode>=300&&response.statusCode<400){
       const loc=response.headers.location;response.destroy();if(!loc)throw new NetworkPolicyError("Redirect without a destination.");
       url=validatePublicUrl(new URL(loc,url).href,options.httpsOnly);continue;

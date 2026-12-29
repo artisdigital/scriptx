@@ -11,6 +11,7 @@ import { PipelineError } from "./url-resolver";
 import { detectPlatform, extractCanonicalIdentity } from "./url-utils";
 import { requireAudibleAudio, type AudioEvidence } from "./transcript-quality";
 import { downloadPublicMedia, withRestrictedProxy, NetworkPolicyError } from "./safe-http";
+import { downloadHlsVod, looksLikeTransportStream } from "./hls-vod";
 import { isProviderUsable, MAX_DURATION_SECONDS, MAX_JOB_DISK_BYTES, MAX_SOURCE_BYTES, MAX_TRANSCRIPTION_BYTES, tryMediaSlot } from "./runtime-policy";
 
 export interface RuntimeDiagnostics {
@@ -181,6 +182,7 @@ export function localDemuxer(header:Buffer):string{
   // Do not allow manifest/concat/remote-reference demuxers disguised as uploads.
   if(header.length<12)throw new PipelineError("validation","Unsupported or corrupt local media file.",422);
   const s=header.toString("ascii",0,12);
+  if(looksLikeTransportStream(header))return "mpegts";
   if(s.slice(4,8)==="ftyp"||s.slice(4,8)==="moov"||s.slice(4,8)==="mdat")return "mov";
   if(s.slice(0,4)==="RIFF"&&s.slice(8,12)==="WAVE")return "wav";
   if(s.slice(0,4)==="OggS")return "ogg";
@@ -191,7 +193,7 @@ export function localDemuxer(header:Buffer):string{
   throw new PipelineError("validation","Unsupported media signature; playlists, manifests and indirect inputs are not accepted.",422);
 }
 async function safeLocalInput(filename:string):Promise<string[]>{
-  const file=await fs.open(filename,"r");let h=Buffer.alloc(32);try{const {bytesRead}=await file.read(h,0,h.length,0);h=h.subarray(0,bytesRead);}finally{await file.close();}
+  const file=await fs.open(filename,"r");let h=Buffer.alloc(564);try{const {bytesRead}=await file.read(h,0,h.length,0);h=h.subarray(0,bytesRead);}finally{await file.close();}
   const demuxer=localDemuxer(h);
   return ["-protocol_whitelist","file,pipe","-f",demuxer,...(demuxer==="mov"?["-enable_drefs","0"]:[])];
 }
@@ -271,18 +273,21 @@ export async function normalizeUploadToAudio(file:File):Promise<{audioBuffer:Buf
 }
 export async function normalizeDirectUrlToAudio(rawUrl:string):Promise<{audioBuffer:Buffer;audioFilename:string;audioMimeType:string;durationSeconds:number;audioEvidence:AudioEvidence}>{
   const u=new URL(rawUrl);
-  if(/\.m3u8$/i.test(u.pathname))throw new PipelineError("validation","HLS playlists are not supported by the bounded file downloader. Upload an authorized local MP4/audio file instead.",422);
+  const isHls=/\.m3u8$/i.test(u.pathname);
   const diag=await getRuntimeDiagnostics();
   if(!diag.ffmpeg_path||!diag.ffprobe_path)throw new PipelineError("audio_extraction","ffmpeg and ffprobe are required.",503);
   return withMediaJob(async dir=>{
     const src=path.join(dir,"input.media");
     try{
-      await downloadPublicMedia(rawUrl,src,MAX_SOURCE_BYTES);
-      await probeAudio(diag.ffprobe_path!,src,dir);
+      const hls=isHls?await downloadHlsVod(rawUrl,src,MAX_SOURCE_BYTES):null;
+      if(!hls)await downloadPublicMedia(rawUrl,src,MAX_SOURCE_BYTES);
+      const sourceDuration=await probeAudio(diag.ffprobe_path!,src,dir);
+      if(hls)verifyMediaDuration(hls.durationSeconds,sourceDuration);
       const normalized=await normalizeMeasured(diag.ffmpeg_path!,diag.ffprobe_path!,src,dir);
+      if(hls)verifyMediaDuration(hls.durationSeconds,normalized.evidence.durationSeconds);
       return {audioBuffer:await readAudio(normalized.audioPath),audioFilename:"audio.mp3",audioMimeType:"audio/mpeg",durationSeconds:normalized.evidence.durationSeconds,audioEvidence:normalized.evidence};
     }catch(err){
-      if(err instanceof NetworkPolicyError)throw new PipelineError("audio_extraction","Public media download was blocked or exceeded its safe limits.",422);
+      if(err instanceof NetworkPolicyError)throw new PipelineError("audio_extraction",isHls?"HLS is unsupported or exceeded safe limits. Only short public unencrypted MPEG-TS VOD playlists are accepted.":"Public media download was blocked or exceeded its safe limits.",422);
       throw extractionError(err);
     }
   });

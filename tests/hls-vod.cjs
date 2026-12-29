@@ -1,0 +1,62 @@
+const assert=require("node:assert/strict"),fs=require("node:fs"),fsp=require("node:fs/promises"),os=require("node:os"),path=require("node:path"),ts=require("typescript"),{Readable}=require("node:stream"),{spawnSync}=require("node:child_process");
+require.extensions[".ts"]=(m,f)=>m._compile(ts.transpileModule(fs.readFileSync(f,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText,f);
+const hls=require("../src/lib/hls-vod.ts"),safe=require("../src/lib/safe-http.ts"),media=require("../src/lib/media-extractor.ts");
+const src=process.argv[2];if(!src)throw Error("usage: node tests/hls-vod.cjs <owned-speech.wav>");
+const host="https://public.example",start=host+"/main.m3u8";
+const vod=(url="segment.ts",extra="",dur=2)=>"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n"+extra+"#EXTINF:"+dur+",\n"+url+"\n#EXT-X-ENDLIST\n";
+function response(body,type="application/vnd.apple.mpegurl",extra={}){
+  const b=Buffer.from(body),r=Readable.from([b.subarray(0,199),b.subarray(199)]);
+  r.statusCode=200;r.headers={"content-type":type,"content-length":String(b.length),...extra};return r;
+}
+(async()=>{
+ const tmp=await fsp.mkdtemp(path.join(os.tmpdir(),"scriptx-hls-test-"));
+ try{
+   let p=hls.parseHlsPlaylist(vod("relative.ts"),start);assert.equal(p.kind,"media");assert.equal(p.segments[0].url,host+"/relative.ts");
+   const master="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000,CODECS=\"mp4a.40.2\"\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=640x360\nhigh/index.m3u8\n";
+   assert.equal(hls.parseHlsPlaylist(master,start).variant,host+"/low/index.m3u8");
+   for(const tag of ['#EXT-X-KEY:METHOD=AES-128,URI="https://public.example/key"','#EXT-X-MAP:URI="init.mp4"','#EXT-X-BYTERANGE:10@0','#EXT-X-DISCONTINUITY','#EXT-X-I-FRAMES-ONLY','#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="key"','#EXT-X-PART:DURATION=1,URI="part.ts"','#EXT-X-MEDIA:TYPE=AUDIO,URI="audio.m3u8"','#EXT-X-FOO:URI="https://127.0.0.1/"']){
+     assert.throws(()=>hls.parseHlsPlaylist(vod("segment.ts",tag+"\n"),start),/HLS:/,tag);
+   }
+   assert.throws(()=>hls.parseHlsPlaylist(vod().replace("#EXT-X-ENDLIST",""),start),/complete VOD/);
+   assert.throws(()=>hls.parseHlsPlaylist(vod("http://public.example/seg.ts"),start));
+   for(const url of ["https://127.0.0.1/seg.ts","https://2130706433/seg.ts","https://169.254.169.254/seg.ts","https://user:pass@public.example/seg.ts","https://public.example:3000/seg.ts","file:///etc/passwd","https://public.example/seg.ts#fragment"])assert.throws(()=>hls.parseHlsPlaylist(vod(url),start));
+   const many="#EXTM3U\n#EXT-X-TARGETDURATION:1\n"+Array.from({length:181},(_,i)=>"#EXTINF:1,\n"+i+".ts\n").join("")+"#EXT-X-ENDLIST";
+   assert.throws(()=>hls.parseHlsPlaylist(many,start),/segment limit/);
+   const tooLong=many.replaceAll("#EXTINF:1,","#EXTINF:60,");assert.throws(()=>hls.parseHlsPlaylist(tooLong,start),/duration/);
+   console.log("PASS parser VOD/master and SSRF, encryption/map/live/unknown tags/byterange/discontinuity/segment and duration limits.");
+   const ff=spawnSync("ffmpeg",["-nostdin","-v","error","-i",src,"-map","0:a:0","-c:a","aac","-b:a","64k","-hls_time","2","-hls_playlist_type","vod","-hls_segment_filename",path.join(tmp,"part%03d.ts"),path.join(tmp,"index.m3u8")],{encoding:"utf8"});
+   assert.equal(ff.status,0,ff.stderr);
+   const playlist=await fsp.readFile(path.join(tmp,"index.m3u8"),"utf8");
+   const entries=hls.parseHlsPlaylist(playlist,host+"/low/index.m3u8");assert.equal(entries.kind,"media");
+   const files=new Map([[start,[master,"application/vnd.apple.mpegurl"]],[host+"/low/index.m3u8",[playlist,"application/vnd.apple.mpegurl"]]]);
+   for(const s of entries.segments)files.set(s.url,[await fsp.readFile(path.join(tmp,path.basename(new URL(s.url).pathname))),"video/mp2t"]);
+   const requests=[];
+   const mocked=async(url)=>{requests.push(url.href);const data=files.get(url.href);assert(data,"unexpected URL: "+url.href);return response(...data);};
+   const output=path.join(tmp,"combined.ts");
+   const downloaded=await hls.downloadHlsVod(start,output,50*1024*1024,{requestForTest:mocked});
+   assert.equal(downloaded.segments,entries.segments.length);assert.equal(requests.length,entries.segments.length+2);assert.equal(downloaded.bytes,fs.statSync(output).size);
+   assert.equal(media.localDemuxer((await fsp.readFile(output)).subarray(0,564)),"mpegts");
+   // Exercise same application entry point and FFmpeg normalization, with only
+   // the network transport mocked; no remote media or live provider.
+   const original=hls.downloadHlsVod;hls.downloadHlsVod=(raw,target,max)=>original(raw,target,max,{requestForTest:mocked});
+   const normalized=await media.normalizeDirectUrlToAudio(start);
+   assert(normalized.audioBuffer.length>1000);assert(normalized.audioEvidence.activeSeconds>1);assert(Math.abs(normalized.durationSeconds-downloaded.durationSeconds)<1);
+   hls.downloadHlsVod=original;
+   console.log("PASS actual owned-speech HLS generated by FFmpeg; lowest master variant/relative TS downloaded through mock; local-only decode and audio duration validated.");
+   const target=()=>path.join(tmp,"must-not-remain.ts");
+   const single=(manifest,segmentHandler)=>async u=>u.href===start?response(manifest):segmentHandler(u);
+   const noFile=()=>assert(!fs.existsSync(target()));
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),25,{requestForTest:mocked}));noFile();
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024,{requestForTest:single(vod(),()=>{const b=Buffer.alloc(188*12);for(let i=0;i<b.length;i+=188)b[i]=0x47;return response(b,"video/mp2t",{"content-length":"1"});})}),/exceeded/);noFile();
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{requestForTest:single(vod(),()=>response(vod(),"video/mp2t"))}),/not standard/);noFile();
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{requestForTest:single(vod(),()=>{const r=response("x");r.statusCode=302;r.headers.location="https://127.0.0.1/private.ts";return r;})}));noFile();
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{resolver:async()=>[{address:"8.8.8.8",family:4},{address:"127.0.0.1",family:4}]}),/nonpublic/);noFile();
+   const rebound=single(vod("https://rebind.example/part.ts"),async u=>{await safe.resolvePublicIPv4(u.hostname,async()=>[{address:"127.0.0.1",family:4}]);throw Error("must not reach network");});
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{requestForTest:rebound}),/nonpublic/);noFile();
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{requestForTest:async()=>response(master)}),/nested master/);noFile();
+   const loop="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nmain.m3u8";
+   await assert.rejects(()=>hls.downloadHlsVod(start,target(),1024*1024,{requestForTest:async()=>response(loop)}),/playlist loop/);noFile();
+   console.log("PASS combined byte caps, content spoof, redirect/private/mixed DNS, nested/repeated playlist and partial-output cleanup.");
+   console.log("ALL HLS REGRESSIONS PASS - no public network/media or provider calls.");
+ }finally{await fsp.rm(tmp,{recursive:true,force:true});}
+})().catch(e=>{console.error(e);process.exitCode=1;});

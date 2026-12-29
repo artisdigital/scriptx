@@ -85,3 +85,18 @@ Then set `WORKER_URL=https://<your-worker-host>` on the Next.js app.
 | `COOKIES_B64` | Optional | Base64-encoded Netscape `cookies.txt` for YouTube/Instagram bot-check fallback |
 | `NEXT_PUBLIC_SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | Optional | Persistent Supabase cache & Hook Vault (falls back to in-memory store if omitted) |
 | `FREE_DAILY_LIMIT` | Optional | Daily free runs per IP (default: `3`; failed runs never consume quota) |
+
+### Individual direct HLS links (bounded support)
+
+Public HTTPS `.m3u8` links are accepted only for complete, unencrypted,
+continuous MPEG-TS VOD playlists (one optional master playlist with an
+embedded-audio variant). The server selects the lowest advertised bandwidth
+variant and downloads each segment through its DNS-pinned HTTPS client; it
+never passes external URLs or playlists to FFmpeg. Limits: 15 minutes, 180
+segments, 50 MiB combined downloaded playlist/media bytes and 120 seconds
+network acquisition. fMP4/init-map, encrypted/DRM, live/event, discontinuous,
+byte-range, alternate-audio, nested-master and unknown playlist extensions
+are rejected. Use an authorized local media upload for unsupported playlists.
+No per-user login/cookies or DRM bypass is provided.
+
+Offline HLS regression: `node tests/hls-vod.cjs <owned-speech.wav>`.
